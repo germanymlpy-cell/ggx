@@ -1,0 +1,95 @@
+services:
+  - type: web
+    name: hcaptcha-tracker
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: DISCORD_BOT_TOKEN
+        sync: false
+      - key: DISCORD_CHANNEL_ID
+        sync: false
+      - key: DISCORD_OWNER_ID
+        sync: false
+      - key: DISCORD_GUILD_ID
+        sync: false
+      - key: MONGODB_URI
+        sync: false
+      - key: MONGODB_DB
+        value: hcaptcha_tracker
+      - key: ADMIN_API_KEY
+        sync: false
+      - key: PORT
+        value: "8080"
+      - key: WEB_HOST
+        value: 0.0.0.0
+      - key: DATA_DIR
+        value: /app/data
+      - key: TMP_DIR
+        value: /tmp/hctracker
+      - key: SELF_PING_ENABLED
+        value: "true"
+      - key: SELF_PING_INTERVAL_SECONDS
+        value: "600"
+      - key: TRACKER_ENABLED
+        value: "true"
+      - key: TRACKER_INTERVAL_SECONDS
+        value: "240"
+      - key: TRACKER_SAMPLES_PER_TARGET
+        value: "3"
+      - key: TRACKER_STARTUP_DELAY_SECONDS
+        value: "12"
+      - key: SEED_BASELINE
+        value: "true"
+      - key: AUTO_COLLECT_ON_START
+        value: "true"
+      - key: AUTO_COLLECT_TOTAL
+        value: "100"
+      - key: AUTO_COLLECT_DRAG_DROP_CAP
+        value: "60"
+      - key: AUTO_COLLECT_VIDEO_CAP
+        value: "10"
+      - key: COLLECT_MAX_ATTEMPTS
+        value: "2000"
+      - key: COLLECT_TIME_LIMIT_SECONDS
+        value: "900"
+      - key: COLLECT_MAX_TOTAL_MB
+        value: "180"
+      - key: SOLVABLE_POLICY
+        value: skip_solvable
+      - key: SCRAP_WORKERS
+        value: "2"
+      - key: SCRAP_TIME_LIMIT_SECONDS
+        value: "240"
+      - key: SCRAP_MAX_ATTEMPTS
+        value: "600"
+      - key: SETUP_TIME_LIMIT_SECONDS
+        value: "75"
+      - key: SETUP_MAX_ATTEMPTS
+        value: "120"
+      - key: REFERENCE_MAX_SIDE
+        value: "512"
+      - key: REFERENCE_JPEG_QUALITY
+        value: "78"
+      - key: DISCORD_UPLOAD_LIMIT_MB
+        value: "8"
+      - key: DISCORD_MAX_ZIP_PARTS
+        value: "20"
+      - key: MAX_MEDIA_BYTES_PER_TASK
+        value: "6000000"
+      - key: MAX_MEDIA_FILE_BYTES
+        value: "5000000"
+      - key: HCAPTCHA_MIN_DELAY
+        value: "0.20"
+      - key: HCAPTCHA_MAX_DELAY
+        value: "0.45"
+      - key: HCAPTCHA_TIMEOUT
+        value: "25"
+      - key: PROXY_URLS
+        sync: false
+      - key: TARGETS_JSON
+        sync: false
+      - key: LOG_LEVEL
+        value: INFO
