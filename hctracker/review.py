@@ -221,9 +221,7 @@ async def scrape_review_samples(
         if target is None:
             await asyncio.sleep(min(wait_s, 1.5))
             continue
-        delay = random.uniform(settings.hcaptcha_min_delay, settings.hcaptcha_max_delay)
-        if delay > 0:
-            await asyncio.sleep(delay)
+        # HCaptchaClient enforces the shared per-target HCAPTCHA_*_DELAY spacing.
         if result.attempts >= limit_attempts or (time.monotonic() - started) >= limit_s:
             break
         if len(result.samples) >= want:

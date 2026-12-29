@@ -90,23 +90,29 @@ class Settings:
     tracker_samples_per_target: int = 3
     tracker_startup_delay_seconds: int = 12
     seed_baseline: bool = True
-    # Collection defaults
-    auto_collect_on_start: bool = True
-    auto_collect_total: int = 100
+    # Collection defaults (per question: 60 tasks normal, 10 tasks video).
+    # Collection is manual by default: new-challenge alerts wait for the Scrap
+    # button (or `/collect`). Set AUTO_COLLECT_ON_START=true to opt into a
+    # startup queue for new/unreviewed questions.
+    auto_collect_on_start: bool = False
+    auto_collect_total: int = 60
     auto_collect_drag_drop_cap: int = 60
     auto_collect_video_cap: int = 10
-    collect_total_default: int = 100
+    collect_total_default: int = 60
     collect_drag_drop_default: int = 60
     collect_video_default: int = 10
     collect_max_attempts: int = 2000
     collect_time_limit_seconds: int = 900
     collect_max_total_mb: int = 180
+    # Parallel fetch workers for /collect, the alert Scrap button, the auto
+    # queue and CLI collect (lightweight HTTP clients sharing the HSW pool).
+    collect_workers: int = 3
     default_sitekeys: str = ""
     # Solvability policy: skip_solvable (do not scrape model-solvable questions),
     # only_solvable, or off (scrape everything).
     solvable_policy: str = "skip_solvable"
     # /scrap
-    scrap_workers: int = 2
+    scrap_workers: int = 3
     scrap_time_limit_seconds: int = 240
     scrap_max_attempts: int = 600
     # /setup review scrape
@@ -116,11 +122,14 @@ class Settings:
     reference_max_side: int = 512
     reference_jpeg_quality: int = 78
     # hCaptcha network
+    hsw_workers: int = 2  # persistent Playwright worker threads (each owns one browser)
     hcaptcha_min_delay: float = 0.20
     hcaptcha_max_delay: float = 0.45
     hcaptcha_timeout: float = 25.0
     hcaptcha_version: str = ""
     proxy_urls: list[str] = field(default_factory=list)
+    proxy_cooldown_seconds: int = 60
+    proxy_max_cooldown_seconds: int = 600
     # Discord uploads
     discord_upload_limit_mb: float = 8.0
     discord_max_zip_parts: int = 20
@@ -131,7 +140,7 @@ class Settings:
     targets: list[TargetSpec] = field(default_factory=list)
     # Misc
     log_level: str = "INFO"
-    app_version: str = "1.0.0"
+    app_version: str = "1.6.0"
 
     @property
     def upload_limit_bytes(self) -> int:
@@ -193,7 +202,15 @@ def _parse_proxies() -> list[str]:
             pass
     if raw:
         items.extend(raw.replace("\n", ",").split(","))
-    return [p.strip() for p in items if p.strip()]
+    # Deduplicate while preserving order (rotating endpoints first, then sticky).
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        value = item.strip()
+        if value and value not in seen:
+            seen.add(value)
+            out.append(value)
+    return out
 
 
 def load_settings(env_file: str | Path = ".env") -> Settings:
@@ -224,39 +241,46 @@ def load_settings(env_file: str | Path = ".env") -> Settings:
         tracker_samples_per_target=max(1, _env_int("TRACKER_SAMPLES_PER_TARGET", 3)),
         tracker_startup_delay_seconds=max(0, _env_int("TRACKER_STARTUP_DELAY_SECONDS", 12)),
         seed_baseline=_env_bool("SEED_BASELINE", True),
-        auto_collect_on_start=_env_bool("AUTO_COLLECT_ON_START", True),
-        auto_collect_total=max(1, _env_int("AUTO_COLLECT_TOTAL", 100)),
+        auto_collect_on_start=_env_bool("AUTO_COLLECT_ON_START", False),
+        auto_collect_total=max(1, _env_int("AUTO_COLLECT_TOTAL", 60)),
         auto_collect_drag_drop_cap=max(0, _env_int("AUTO_COLLECT_DRAG_DROP_CAP", 60)),
         auto_collect_video_cap=max(0, _env_int("AUTO_COLLECT_VIDEO_CAP", 10)),
-        collect_total_default=100,
+        collect_total_default=60,
         collect_drag_drop_default=60,
         collect_video_default=10,
         collect_max_attempts=max(10, _env_int("COLLECT_MAX_ATTEMPTS", 2000)),
         collect_time_limit_seconds=max(30, _env_int("COLLECT_TIME_LIMIT_SECONDS", 900)),
         collect_max_total_mb=max(10, _env_int("COLLECT_MAX_TOTAL_MB", 180)),
+        collect_workers=max(1, min(8, _env_int("COLLECT_WORKERS", 3))),
         default_sitekeys=os.environ.get("DEFAULT_SITEKEYS", "").strip(),
         solvable_policy=_parse_policy(os.environ.get("SOLVABLE_POLICY", "skip_solvable")),
-        scrap_workers=max(1, min(4, _env_int("SCRAP_WORKERS", 2))),
+        scrap_workers=max(1, min(8, _env_int("SCRAP_WORKERS", 3))),
         scrap_time_limit_seconds=max(20, _env_int("SCRAP_TIME_LIMIT_SECONDS", 240)),
         scrap_max_attempts=max(10, _env_int("SCRAP_MAX_ATTEMPTS", 600)),
         setup_time_limit_seconds=max(15, _env_int("SETUP_TIME_LIMIT_SECONDS", 75)),
         setup_max_attempts=max(10, _env_int("SETUP_MAX_ATTEMPTS", 120)),
         reference_max_side=max(128, min(1024, _env_int("REFERENCE_MAX_SIDE", 512))),
         reference_jpeg_quality=max(40, min(95, _env_int("REFERENCE_JPEG_QUALITY", 78))),
+        hsw_workers=max(1, min(8, _env_int("HSW_WORKERS", 2))),
         hcaptcha_min_delay=max(0.0, _env_float("HCAPTCHA_MIN_DELAY", 0.20)),
         hcaptcha_max_delay=max(0.0, _env_float("HCAPTCHA_MAX_DELAY", 0.45)),
         hcaptcha_timeout=max(5.0, _env_float("HCAPTCHA_TIMEOUT", 25.0)),
         hcaptcha_version=os.environ.get("HCAPTCHA_VERSION", "").strip(),
         proxy_urls=_parse_proxies(),
+        proxy_cooldown_seconds=max(5, _env_int("PROXY_COOLDOWN_SECONDS", 60)),
+        proxy_max_cooldown_seconds=max(30, _env_int("PROXY_MAX_COOLDOWN_SECONDS", 600)),
         discord_upload_limit_mb=max(1.0, min(20.0, _env_float("DISCORD_UPLOAD_LIMIT_MB", 8.0))),
         discord_max_zip_parts=max(1, _env_int("DISCORD_MAX_ZIP_PARTS", 20)),
         max_media_bytes_per_task=max(500_000, _env_int("MAX_MEDIA_BYTES_PER_TASK", 6_000_000)),
         max_media_file_bytes=max(200_000, _env_int("MAX_MEDIA_FILE_BYTES", 5_000_000)),
         targets=_parse_targets(),
         log_level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+        app_version=os.environ.get("APP_VERSION", "1.6.0").strip() or "1.6.0",
     )
     if s.hcaptcha_max_delay < s.hcaptcha_min_delay:
         s.hcaptcha_max_delay = s.hcaptcha_min_delay
+    if s.proxy_max_cooldown_seconds < s.proxy_cooldown_seconds:
+        s.proxy_max_cooldown_seconds = s.proxy_cooldown_seconds
     return s
 
 
@@ -270,8 +294,12 @@ def public_config_summary(s: Settings) -> dict[str, Any]:
         "tracker_interval_seconds": s.tracker_interval_seconds,
         "tracker_samples_per_target": s.tracker_samples_per_target,
         "proxies": len(s.proxy_urls),
+        "proxy_cooldown_seconds": s.proxy_cooldown_seconds,
+        "proxy_max_cooldown_seconds": max(s.proxy_max_cooldown_seconds, s.proxy_cooldown_seconds),
         "auto_collect_on_start": s.auto_collect_on_start,
         "solvable_policy": s.solvable_policy,
+        "collect_workers": s.collect_workers,
         "scrap_workers": s.scrap_workers,
+        "hsw_workers": s.hsw_workers,
         "reference_max_side": s.reference_max_side,
     }

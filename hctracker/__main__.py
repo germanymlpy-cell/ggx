@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from .catalog import CATALOG_VERSION
-from .collector import CollectRequest, Collector, counts_line
+from .collector import CollectRequest, Collector, counts_line, quota_for_question
 from .config import Settings, TargetSpec, load_settings, public_config_summary
 from .hcaptcha import HCaptchaClient
 from .hsw_worker import HswWorker
@@ -105,7 +105,7 @@ async def _run_bot(settings: Settings) -> int:
 
 async def _probe(settings: Settings, samples: int, sitekey: str | None, per_target: bool = True) -> int:
     targets = _select_targets(settings, sitekey)
-    hsw = HswWorker()
+    hsw = HswWorker(settings.hsw_workers)
     await asyncio.to_thread(hsw.start, True, 50.0)
     if hsw.stats().get("init_error"):
         print(f"Playwright error: {hsw.stats()['init_error']}")
@@ -145,7 +145,7 @@ async def _probe(settings: Settings, samples: int, sitekey: str | None, per_targ
 
 
 async def _collect_cli(settings: Settings, args: argparse.Namespace) -> int:
-    hsw = HswWorker()
+    hsw = HswWorker(settings.hsw_workers)
     await asyncio.to_thread(hsw.start, True, 50.0)
     if hsw.stats().get("init_error"):
         print(f"Playwright error: {hsw.stats()['init_error']}")
@@ -157,13 +157,29 @@ async def _collect_cli(settings: Settings, args: argparse.Namespace) -> int:
         client = HCaptchaClient(settings, hsw)
         await client.ensure_version()
         collector = Collector(settings, client, storage, hsw)
-        question = (args.question or "").strip() or None
+        question = (args.question or "").strip()
+        if not question:
+            raise SystemExit("--question is required: mixed batches are disabled (one question per collection)")
+        # Per-question quota: explicit --total wins, otherwise 60 normal / 10 video.
+        family_id = None
+        if args.total is None:
+            families = await storage.list_families(limit=1000, include_baseline=True)
+            total_req, family = quota_for_question(
+                question,
+                families,
+                default=settings.collect_total_default,
+                video_default=settings.collect_video_default,
+            )
+            family_id = (family or {}).get("id")
+        else:
+            total_req = int(args.total)
         ref_path = getattr(args, "reference", None)
         ref_bytes = Path(ref_path).expanduser().read_bytes() if ref_path else None
-        workers = max(1, min(4, int(getattr(args, "workers", 1) or 1)))
+        workers = max(1, min(8, int(getattr(args, "workers", 0) or settings.collect_workers)))
         request = CollectRequest(
-            total=int(args.total if args.total is not None else settings.collect_total_default),
+            total=total_req,
             question=question,
+            family_id=family_id,
             sitekey=(args.sitekey or "").strip() or None,
             drag_drop_cap=args.drag_drop_cap,
             video_cap=args.video_cap,
@@ -265,7 +281,7 @@ async def _scrap_cli(settings: Settings, args: argparse.Namespace) -> int:
         ref_bytes = p.read_bytes()
         ref_name = p.name
 
-    hsw = HswWorker()
+    hsw = HswWorker(settings.hsw_workers)
     await asyncio.to_thread(hsw.start, True, 50.0)
     if hsw.stats().get("init_error"):
         print(f"Playwright error: {hsw.stats()['init_error']}")
@@ -277,7 +293,7 @@ async def _scrap_cli(settings: Settings, args: argparse.Namespace) -> int:
         await client.ensure_version()
         collector = Collector(settings, client, storage, hsw)
         workers = max(2, min(8, int(args.workers or settings.scrap_workers)))
-        extra_clients = [HCaptchaClient(settings, hsw) for _ in range(workers - 1)]
+        extra_clients = [client.clone() for _ in range(workers - 1)]
         request = CollectRequest(
             total=int(args.tasks),
             question=question,
@@ -356,7 +372,7 @@ async def _setup_cli(settings: Settings, args: argparse.Namespace) -> int:
             raise SystemExit(f"unknown sitekey: {sk}")
         if not found[0].enabled:
             raise SystemExit(f"sitekey is disabled in TARGETS: {sk}")
-    hsw = HswWorker()
+    hsw = HswWorker(settings.hsw_workers)
     await asyncio.to_thread(hsw.start, True, 50.0)
     storage = await create_storage(settings)
     try:
@@ -444,9 +460,9 @@ def build_parser() -> argparse.ArgumentParser:
     probe_p.add_argument("--samples", type=int, default=3, help="Samples per target (default 3)")
     probe_p.add_argument("--sitekey", default="", help="Limit to one sitekey")
 
-    collect_p = sub.add_parser("collect", help="Collect a batch locally (no Discord) and keep ZIPs in --out")
-    collect_p.add_argument("--total", type=int, default=100)
-    collect_p.add_argument("--question", default="")
+    collect_p = sub.add_parser("collect", help="Collect one question locally (no Discord) and keep ZIPs in --out")
+    collect_p.add_argument("--question", required=True, help="Question text to collect (one question per run)")
+    collect_p.add_argument("--total", type=int, default=None, help="Tasks (default: 60 normal / 10 video question)")
     collect_p.add_argument("--drag-drop-cap", type=int, default=None)
     collect_p.add_argument("--video-cap", type=int, default=None)
     collect_p.add_argument("--sitekey", default="")
@@ -455,7 +471,9 @@ def build_parser() -> argparse.ArgumentParser:
     collect_p.add_argument("--max-attempts", type=int, default=None)
     collect_p.add_argument("--force", action="store_true", help="Ignore SOLVABLE_POLICY for this run")
     collect_p.add_argument("--reference", default="", help="Optional reference image path (perceptual match)")
-    collect_p.add_argument("--workers", type=int, default=1, help="Concurrent fetch workers (default 1)")
+    collect_p.add_argument(
+        "--workers", type=int, default=0, help="Concurrent fetch workers (default COLLECT_WORKERS=3)"
+    )
 
     scrap_p = sub.add_parser("scrap", help="Targeted scrape of one question (extra parallel scraper, optional reference image)")
     scrap_p.add_argument("--question", required=True)
@@ -464,7 +482,9 @@ def build_parser() -> argparse.ArgumentParser:
     scrap_p.add_argument("--host", default="")
     scrap_p.add_argument("--reference", default="", help="Reference image path to match perceptually")
     scrap_p.add_argument("--force", action="store_true", help="Ignore SOLVABLE_POLICY for this run")
-    scrap_p.add_argument("--workers", type=int, default=0, help="Parallel scrapers (default SCRAP_WORKERS, min 2)")
+    scrap_p.add_argument(
+        "--workers", type=int, default=0, help="Parallel scrapers (default SCRAP_WORKERS=3, min 2, max 8)"
+    )
     scrap_p.add_argument("--out", default="./scrap_out")
     scrap_p.add_argument("--time-limit", type=int, default=None)
     scrap_p.add_argument("--max-attempts", type=int, default=None)

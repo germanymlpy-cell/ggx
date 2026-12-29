@@ -100,28 +100,57 @@ class _Runtime:
         }
 
 
+class _SharedState:
+    """Version cache, cooldown/runtime stats and proxy cursor shared by clones.
+
+    Parallel fetch workers are lightweight `HCaptchaClient` clones that share
+    this state, so a 429 cooldown set by one worker immediately pauses the
+    target for every other worker and proxy rotation is deterministic across
+    the whole process.
+    """
+
+    def __init__(self, settings: Settings) -> None:
+        self.version: str | None = settings.hcaptcha_version.strip() or None
+        self.version_fetched_at: float = 0.0
+        self.version_lock = threading.Lock()
+        self.stats_lock = threading.Lock()
+        self.runtime: dict[str, _Runtime] = {t.sitekey: _Runtime() for t in settings.targets}
+        self.proxy_index = 0
+        # Per-proxy health (indexed by position in settings.proxy_urls, never
+        # by URL, so credentials are never logged or exposed in status output).
+        self.proxy_index_by_url: dict[str, int] = {}
+        for idx, url in enumerate(settings.proxy_urls):
+            self.proxy_index_by_url.setdefault(url, idx)
+        self.proxy_cooldown: dict[int, float] = {}
+        self.proxy_failures: dict[int, int] = {}
+        self.proxy_successes: dict[int, int] = {}
+        # Next allowed request start per sitekey so parallel workers space
+        # requests to the same target while different targets run in parallel.
+        self.target_next: dict[str, float] = {}
+
+
 class HCaptchaClient:
-    def __init__(self, settings: Settings, hsw: HswWorker) -> None:
+    def __init__(self, settings: Settings, hsw: HswWorker, shared: _SharedState | None = None) -> None:
         self.settings = settings
         self.hsw = hsw
-        self._version: str | None = settings.hcaptcha_version.strip() or None
-        self._version_fetched_at: float = 0.0
-        self._version_lock = threading.Lock()
-        self._stats_lock = threading.Lock()
-        self._runtime: dict[str, _Runtime] = {t.sitekey: _Runtime() for t in settings.targets}
-        self._proxy_index = 0
+        self._shared = shared or _SharedState(settings)
+
+    def clone(self) -> "HCaptchaClient":
+        """Lightweight extra fetch worker sharing version cache/stats/cooldowns."""
+        return HCaptchaClient(self.settings, self.hsw, shared=self._shared)
 
     # ── version ──────────────────────────────────────────────────────────
     def get_version(self, force: bool = False) -> str:
-        with self._version_lock:
+        shared = self._shared
+        with shared.version_lock:
             now = time.time()
-            fresh = self._version and (now - self._version_fetched_at) < VERSION_TTL_SECONDS
+            fresh = shared.version and (now - shared.version_fetched_at) < VERSION_TTL_SECONDS
             if fresh and not force:
-                return self._version  # type: ignore[return-value]
+                return shared.version  # type: ignore[return-value]
             if self.settings.hcaptcha_version.strip() and not force:
-                self._version = self.settings.hcaptcha_version.strip()
-                self._version_fetched_at = now
-                return self._version
+                shared.version = self.settings.hcaptcha_version.strip()
+                shared.version_fetched_at = now
+                return shared.version
             try:
                 resp = requests.get(
                     "https://hcaptcha.com/1/api.js?render=explicit",
@@ -130,35 +159,35 @@ class HCaptchaClient:
                 )
                 versions = re.findall(r"v1/([A-Za-z0-9]+)/static", resp.text or "")
                 if versions:
-                    self._version = versions[0]
-                    self._version_fetched_at = now
-                    return self._version
+                    shared.version = versions[0]
+                    shared.version_fetched_at = now
+                    return shared.version
             except Exception as exc:
                 log.warning("could not fetch hCaptcha version: %s", exc)
-            if not self._version:
-                self._version = FALLBACK_VERSION
-            self._version_fetched_at = now
-            return self._version
+            if not shared.version:
+                shared.version = FALLBACK_VERSION
+            shared.version_fetched_at = now
+            return shared.version
 
     async def ensure_version(self) -> str:
         return await asyncio.to_thread(self.get_version)
 
     def cached_version(self) -> str:
-        return self._version or ""
+        return self._shared.version or ""
 
     # ── runtime stats ────────────────────────────────────────────────────
     def cooldown_remaining(self, sitekey: str) -> float:
-        with self._stats_lock:
-            rt = self._runtime.get(sitekey)
+        with self._shared.stats_lock:
+            rt = self._shared.runtime.get(sitekey)
             if not rt:
                 return 0.0
             return max(0.0, rt.cooldown_until - time.time())
 
     def runtime_snapshot(self) -> dict[str, dict[str, Any]]:
-        with self._stats_lock:
+        with self._shared.stats_lock:
             now = time.time()
             out: dict[str, dict[str, Any]] = {}
-            for key, rt in self._runtime.items():
+            for key, rt in self._shared.runtime.items():
                 d = rt.as_dict()
                 d["cooldown_remaining"] = round(max(0.0, rt.cooldown_until - now), 1)
                 out[key] = d
@@ -166,8 +195,8 @@ class HCaptchaClient:
 
     def _mark(self, target: TargetSpec, result: FetchResult) -> None:
         now = time.time()
-        with self._stats_lock:
-            rt = self._runtime.setdefault(target.sitekey, _Runtime())
+        with self._shared.stats_lock:
+            rt = self._shared.runtime.setdefault(target.sitekey, _Runtime())
             rt.attempts += 1
             if result.status == "challenge":
                 rt.challenges += 1
@@ -204,9 +233,116 @@ class HCaptchaClient:
         proxies = self.settings.proxy_urls
         if not proxies:
             return None
-        with self._stats_lock:
-            self._proxy_index = (self._proxy_index + 1) % len(proxies)
-            return proxies[self._proxy_index]
+        shared = self._shared
+        now = time.time()
+        with shared.stats_lock:
+            n = len(proxies)
+            start = shared.proxy_index
+            fallback_idx: int | None = None
+            fallback_until: float | None = None
+            # Start after the previous index (round-robin) and skip any proxy
+            # currently in cooldown after 429/5xx/network failures.
+            for step in range(1, n + 1):
+                idx = (start + step) % n
+                until = shared.proxy_cooldown.get(idx, 0.0)
+                if until <= now:
+                    shared.proxy_index = idx
+                    return proxies[idx]
+                if fallback_until is None or until < fallback_until:
+                    fallback_until = until
+                    fallback_idx = idx
+            # Every proxy is cooling down: use the one that recovers soonest.
+            assert fallback_idx is not None
+            shared.proxy_index = fallback_idx
+            log.debug(
+                "all %d proxy(ies) cooling down; using #%d (ready in %.0fs)",
+                n, fallback_idx + 1, max(0.0, (fallback_until or now) - now),
+            )
+            return proxies[fallback_idx]
+
+    def _mark_proxy(
+        self, proxy: str | None, result: FetchResult | None, *, network_error: bool = False
+    ) -> None:
+        """Update per-proxy health/cooldown without logging proxy credentials."""
+        if not proxy:
+            return
+        shared = self._shared
+        idx = shared.proxy_index_by_url.get(proxy)
+        if idx is None:
+            return
+        status = result.status if result is not None else "error"
+        failed = (
+            network_error
+            or status == "rate_limited"
+            or status in ("config_failed", "http_error", "bad_json")
+        )
+        now = time.time()
+        with shared.stats_lock:
+            if failed:
+                fails = shared.proxy_failures.get(idx, 0) + 1
+                shared.proxy_failures[idx] = fails
+                base = max(1, int(self.settings.proxy_cooldown_seconds))
+                cap = max(base, int(self.settings.proxy_max_cooldown_seconds))
+                delay = min(cap, base * (2 ** (fails - 1)))
+                shared.proxy_cooldown[idx] = now + delay
+                reason = "network error" if network_error else status
+                if status == "http_error" and result is not None and result.http_status:
+                    reason = f"HTTP {result.http_status}"
+                log.info(
+                    "proxy #%d of %d cooling down %.0fs after %s (fail streak %d)",
+                    idx + 1, len(self.settings.proxy_urls), delay, reason, fails,
+                )
+            elif status in ("challenge", "autopass", "no_challenge"):
+                shared.proxy_failures.pop(idx, None)
+                shared.proxy_cooldown.pop(idx, None)
+                shared.proxy_successes[idx] = shared.proxy_successes.get(idx, 0) + 1
+            # Other statuses (e.g. HSW solve errors) neither penalise nor reset a proxy.
+
+    def proxy_snapshot(self) -> dict[str, Any]:
+        """Secret-free proxy pool health summary for /status and the dashboard."""
+        n = len(self.settings.proxy_urls)
+        shared = self._shared
+        now = time.time()
+        with shared.stats_lock:
+            cooling = 0
+            soonest = 0.0
+            for idx in range(n):
+                until = shared.proxy_cooldown.get(idx, 0.0)
+                if until > now:
+                    cooling += 1
+                    rem = until - now
+                    if soonest == 0.0 or rem < soonest:
+                        soonest = rem
+            return {
+                "total": n,
+                "cooling_down": cooling,
+                "soonest_ready_seconds": round(soonest, 1),
+                "failures": sum(shared.proxy_failures.values()),
+                "successes": sum(shared.proxy_successes.values()),
+            }
+
+    def _pace_target(self, target: TargetSpec) -> None:
+        """Reserve the next request slot for a target (shared by all clones).
+
+        Parallel workers can fetch different sitekeys at the same time, but
+        requests to the *same* sitekey are spaced by
+        HCAPTCHA_MIN_DELAY..HCAPTCHA_MAX_DELAY, so concurrency does not
+        multiply the per-target request rate.
+        """
+        lo = max(0.0, self.settings.hcaptcha_min_delay)
+        hi = max(lo, self.settings.hcaptcha_max_delay)
+        if hi <= 0:
+            return
+        shared = self._shared
+        while True:
+            now = time.time()
+            with shared.stats_lock:
+                nxt = shared.target_next.get(target.sitekey, 0.0)
+                if nxt <= now:
+                    shared.target_next[target.sitekey] = now + random.uniform(lo, hi)
+                    return
+                wait = nxt - now
+            time.sleep(min(max(wait, 0.005), 0.5))
 
     def _new_session(self, proxy: str | None) -> tls_client.Session:
         session = tls_client.Session(client_identifier="chrome_131", random_tls_extension_order=True)
@@ -220,16 +356,20 @@ class HCaptchaClient:
         t0 = time.time()
         result: FetchResult
         proxy: str | None = None
+        network_error = False
         try:
+            self._pace_target(target)
             proxy = self._next_proxy()
             result = self._fetch_inner(target, proxy)
         except Exception as exc:
+            network_error = True
             log.debug("fetch error for %s: %r", target.sitekey, exc)
             result = FetchResult(status="error", error=f"{type(exc).__name__}: {exc}", proxy=proxy)
         result.elapsed = round(time.time() - t0, 3)
         if result.proxy is None:
             result.proxy = proxy
         self._mark(target, result)
+        self._mark_proxy(proxy, result, network_error=network_error)
         return result
 
     async def fetch_async(self, target: TargetSpec) -> FetchResult:

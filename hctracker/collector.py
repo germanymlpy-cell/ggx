@@ -1,11 +1,15 @@
-"""Batch collector: scrape tasks, package ZIP parts + preview, deliver, delete.
+"""Batch collector: scrape tasks, package per-question ZIP parts + previews, deliver, delete.
 
 Quotas:
-  * Mixed batch (no question): total defaults to 100, at most 60 drag & drop
-    tasks and 10 video tasks; the rest are still-image area-select tasks.
-  * Question batch (`question` set): collects `total` tasks of that question
-    (fuzzy matched family). Per-kind caps default to `total` unless the caller
-    passes explicit caps.
+  * Every collection targets ONE question family (fuzzy matched by question
+    text across formats). Per question the defaults are 60 tasks for normal
+    questions (drag & drop + still area select) and 10 tasks for video questions.
+  * Mixed batches are not produced: each question gets its own ZIP(s) that
+    contain only files for that question, each packaged with its own info.json
+    and preview. A batch can still contain GIF/video yields from the same
+    question when `vlas=true` is served for it.
+  * `total`, `drag_drop_cap` and `video_cap` remain as explicit overrides for
+    advanced callers; defaults follow the per-kind quotas above.
 
 Only two hCaptcha challenge types are collected:
   * image_drag_drop
@@ -59,21 +63,90 @@ KIND_ORDER = ("drag_drop", "video", "area_select")
 MAX_TASKS_PER_CHALLENGE = 16  # matches MediaDownloader tasklist slice
 
 
+DEFAULT_QUESTION_TOTAL = 60
+DEFAULT_VIDEO_TOTAL = 10
+DEFAULT_DRAG_CAP = 60
+DEFAULT_VIDEO_CAP = 10
+MAX_TOTAL_PER_JOB = 300
+
+
+def question_is_video(family: dict[str, Any] | None) -> bool:
+    """True when a stored question family is a video-only challenge."""
+    if not family:
+        return False
+    if bool(family.get("is_video")) or family.get("kind") == "video":
+        return True
+    variants = family.get("variants")
+    if isinstance(variants, dict) and variants:
+        votes = [
+            bool((v or {}).get("signature", {}).get("v"))
+            for v in variants.values()
+            if isinstance(v, dict)
+        ]
+        if votes and all(votes):
+            return True
+    return False
+
+
+def question_quota(
+    family: dict[str, Any] | None,
+    *,
+    default: int = DEFAULT_QUESTION_TOTAL,
+    video_default: int = DEFAULT_VIDEO_TOTAL,
+) -> int:
+    """60 tasks per normal question, 10 tasks per video question."""
+    return int(video_default) if question_is_video(family) else int(default)
+
+
+def quota_for_question(
+    question: str,
+    families: list[dict[str, Any]],
+    *,
+    family_id: str | None = None,
+    default: int = DEFAULT_QUESTION_TOTAL,
+    video_default: int = DEFAULT_VIDEO_TOTAL,
+) -> tuple[int, dict[str, Any] | None]:
+    """Resolve a question to its stored family (if any) and default quota.
+
+    A question counts as video only when every stored format family matching
+    the text is video. If the same prompt also exists as a still/drag format,
+    the normal quota (60) applies and the video cap still limits video tasks.
+    """
+    hint = None
+    if family_id:
+        hint = next((f for f in families if f.get("id") == family_id), None)
+    if hint is not None:
+        return question_quota(hint, default=default, video_default=video_default), hint
+    if not (question or "").strip():
+        return int(default), None
+    matcher = QuestionMatcher(question, families)
+    matched = matcher.matched_families
+    if not matched:
+        return int(default), None
+    is_video = all(question_is_video(f) for f in matched)
+    return (int(video_default) if is_video else int(default)), matcher.family
+
+
 @dataclass
 class CollectRequest:
-    total: int = 100
+    # `question` is required for every collection: one question per job/ZIP.
+    # `total=None` resolves automatically to 60 tasks for a normal question and
+    # 10 tasks for a video question; an explicit int is honored as-is.
     question: str | None = None
+    total: int | None = None
     sitekey: str | None = None
     drag_drop_cap: int | None = None
     video_cap: int | None = None
     max_attempts: int | None = None
     time_limit: float | None = None
     job_id: str = field(default_factory=lambda: uuid.uuid4().hex[:10])
-    origin: str = "command"  # command | button | auto | scrap | cli | setup
+    origin: str = "command"  # command | button | auto | batch | scrap | cli | setup
     requested_by: str | None = None
     channel_id: str | None = None
     # Explicit target override (used by /scrap when sitekey and/or host are given).
     targets: list[TargetSpec] | None = None
+    # Optional family id (batch jobs): anchors matching + display text to one family.
+    family_id: str | None = None
     # Solvable-policy handling: force=True bypasses SOLVABLE_POLICY for this job.
     force: bool = False
     policy: str | None = None
@@ -85,24 +158,31 @@ class CollectRequest:
     extra_clients: list[HCaptchaClient] = field(default_factory=list)
 
     def effective_total(self) -> int:
-        return max(1, min(int(self.total), 300))
+        raw = DEFAULT_QUESTION_TOTAL if self.total is None else int(self.total)
+        return max(1, min(raw, MAX_TOTAL_PER_JOB))
 
     def effective_caps(self) -> tuple[int, int]:
-        total = self.effective_total()
-        if self.question:
-            drag = total if self.drag_drop_cap is None else max(0, int(self.drag_drop_cap))
-            video = total if self.video_cap is None else max(0, int(self.video_cap))
-        else:
-            drag = 60 if self.drag_drop_cap is None else max(0, int(self.drag_drop_cap))
-            video = 10 if self.video_cap is None else max(0, int(self.video_cap))
+        """Per-kind limits for this job: (drag_drop cap, video cap).
+
+        Defaults: 60 non-video (drag & drop / still area select) and 10 video
+        tasks per question; explicit caller caps still win.
+        """
+        drag = DEFAULT_DRAG_CAP if self.drag_drop_cap is None else max(0, int(self.drag_drop_cap))
+        video = DEFAULT_VIDEO_CAP if self.video_cap is None else max(0, int(self.video_cap))
         return drag, video
+
+    def requested_quota(self, is_video_question: bool = False) -> int:
+        """Default task target for one question: 10 for video questions, else 60."""
+        if self.total is None:
+            return DEFAULT_VIDEO_TOTAL if is_video_question else DEFAULT_QUESTION_TOTAL
+        return self.effective_total()
 
 
 @dataclass
 class JobProgress:
     job_id: str
     phase: str = "starting"
-    total: int = 100
+    total: int = 60
     accepted: int = 0
     counts: dict[str, int] = field(default_factory=lambda: {"drag_drop": 0, "video": 0, "area_select": 0})
     attempts: int = 0
@@ -352,11 +432,7 @@ def _build_info_json(
     info_extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     counts = count_kinds(included)
-    unique_questions = {task.canonical for task in included}
-    single_question = len(unique_questions) == 1
-    question_field = included[0].question if single_question and included else (
-        f"mixed batch ({len(unique_questions)} unique questions)" if included else "no tasks collected"
-    )
+    question_field = included[0].question if included else (request.question or "no tasks collected")
     site_counts: dict[str, dict[str, Any]] = {}
     q_counts: dict[str, int] = {}
     for task in included:
@@ -391,17 +467,20 @@ def _build_info_json(
     return info
 
 
-ZIP_README = """hCaptcha task batch
-===================
+ZIP_README = """hCaptcha per-question task collection
+====================================
+This ZIP contains tasks for ONE question only.
 Structure:
-  info.json                     batch metadata for this ZIP part
+  info.json                     per-question metadata for this ZIP part
+                                (question, type, captured_from sitekeys, counts)
   tasks/task_0001/
       payload.json              raw hCaptcha getcaptcha JSON (URIs, entities, request_config...)
-      meta.json                 normalized metadata (question, type, source sitekey, files)
+      meta.json                 normalized metadata (question, type, captured from sitekey, files)
       task_00_bg.jpeg/.webm     task image/video
       task_00_entity_0.png      drag & drop pieces (with coords/size in meta.json)
 
 Only image_drag_drop and image_label_area_select (including video) challenges are included.
+Default quota per question: 60 tasks (normal) / 10 tasks (video).
 """
 
 
@@ -643,7 +722,7 @@ def compose_messages(
     """Build Discord message payloads (content + file paths)."""
     total_requested = request.effective_total()
     if not tasks:
-        q_line = request.question if request.question else "mixed batch (nothing matched)"
+        q_line = request.question or "(no question given)"
         lines = [
             "**hCaptcha collection finished with no tasks**",
             f"question: {q_line}",
@@ -669,12 +748,9 @@ def compose_messages(
         return [{"content": _truncate_content(lines), "files": files}]
 
     included_counts = count_kinds(tasks)
-    q_counts: dict[str, int] = {}
     site_counts: dict[str, int] = {}
     for task in tasks:
-        q_counts[task.question] = q_counts.get(task.question, 0) + 1
         site_counts[task.sitekey] = site_counts.get(task.sitekey, 0) + 1
-    unique_q = len({t.canonical for t in tasks})
     type_str = types_string(tasks)
     sites = _sites_line(site_counts)
     n = len(tasks)
@@ -686,36 +762,28 @@ def compose_messages(
     )
 
     header_tail = f"reference match  •  {n} tasks" if reference_summary else f"{n} tasks"
-    if unique_q == 1:
-        question_line = f"question: {tasks[0].question}"
-        header_lines = [
-            tasks[0].question,
-            f"{type_str}  •  captured from {sites}",
-            f"{header_tail}  •  {counts_line(included_counts)}",
-        ]
-    else:
-        question_line = f"question: mixed batch — {unique_q} questions"
-        header_lines = [
-            f"Mixed batch — {unique_q} questions",
-            f"{type_str}  •  captured from {sites}",
-            f"{header_tail}  •  {counts_line(included_counts)}",
-        ]
+    question_title = tasks[0].question
+    header_lines = [
+        question_title,
+        f"{type_str}  •  captured from {sites}",
+        f"{header_tail}  •  {counts_line(included_counts)}",
+    ]
     if reference_summary:
         header_lines.append(reference_line(reference_summary))
 
-    lines = ["**hCaptcha batch collected**", question_line, f"type: {type_str}", f"captured from {sites}", tasks_line]
+    question_line = f"question: {question_title}"
+    lines = [
+        "**hCaptcha question collected**",
+        question_line,
+        f"type: {type_str}",
+        f"captured from {sites}",
+        tasks_line,
+    ]
     if reference_summary:
         lines.append(reference_line(reference_summary))
-    if unique_q > 1:
-        ordered_q = sorted(q_counts.items(), key=lambda kv: (-kv[1], kv[0]))
-        lines.append("includes:")
-        for q, cnt in ordered_q[:5]:
-            lines.append(f"  • {cnt}× {q[:110]}")
-        if len(ordered_q) > 5:
-            lines.append(f"  • +{len(ordered_q) - 5} more question(s) in info.json")
     lines.append(zip_line)
     if preview_path is not None:
-        lines.append("preview: contact sheet attached (first tasks of the batch)")
+        lines.append("preview: contact sheet attached (first tasks of this question)")
     if incomplete:
         extra = ""
         if progress.get("skipped_policy"):
@@ -732,6 +800,7 @@ def compose_messages(
     first_files: list[Path] = []
     if preview_path is not None and preview_path.is_file():
         first_files.append(preview_path)
+    # ≤ 10 attachments per message (preview + up to 9 ZIP parts here).
     remaining_slots = max(0, 10 - len(first_files))
     first_zips = zip_paths[:remaining_slots]
     rest_zips = zip_paths[remaining_slots:]
@@ -744,7 +813,7 @@ def compose_messages(
         rest_zips = rest_zips[10:]
         start = sent_zips + 1
         end = sent_zips + len(chunk)
-        content = f"**Batch {request.job_id} — ZIP parts {start}–{end} of {len(zip_paths)}**"
+        content = f"**Question `{request.job_id}` — ZIP parts {start}–{end} of {len(zip_paths)}**"
         if len(chunk) == 1:
             content += f"  •  {chunk[0].stat().st_size / (1024 * 1024):.1f} MB"
         messages.append({"content": content, "files": chunk})
@@ -810,6 +879,27 @@ class Collector:
         request: CollectRequest,
         progress_cb: Callable[[JobProgress], Awaitable[None] | None] | None = None,
     ) -> BatchArtifacts:
+        question = (request.question or "").strip()
+        if not question:
+            raise ValueError("a question is required: mixed batches are disabled; each ZIP contains one question only")
+        request.question = question
+        if request.total is None:
+            # Automatic per-question quota: 60 normal / 10 video. Resolved from
+            # the stored family (by id or fuzzy question text) before the job
+            # starts; an explicit total from the caller is always honored.
+            try:
+                families = await self.storage.list_families(limit=1000, include_baseline=True)
+                quota, fam = quota_for_question(question, families, family_id=request.family_id)
+            except Exception as exc:
+                log.debug("auto quota lookup failed for %r: %s", question[:60], exc)
+                quota, fam = DEFAULT_QUESTION_TOTAL, None
+            request.total = quota
+            if fam is not None and not request.family_id:
+                request.family_id = fam.get("id")
+            log.info(
+                "auto quota for question=%r -> %d tasks (%s)",
+                question[:60], quota, "video question" if quota == DEFAULT_VIDEO_TOTAL else "normal question",
+            )
         job_dir = self.settings.tmp_dir / "jobs" / _safe_slug(request.job_id)
         if job_dir.exists():
             shutil.rmtree(job_dir, ignore_errors=True)
@@ -872,14 +962,37 @@ class Collector:
     ) -> BatchArtifacts:
         targets = self._targets_for(request)
         families = await self.storage.list_families(limit=1000, include_baseline=True)
+        hint = None
+        if getattr(request, "family_id", None):
+            hint = next((f for f in families if f.get("id") == request.family_id), None)
         matcher = QuestionMatcher(request.question, families) if request.question else None
+        # A family hint (or an exact stored family match key) keeps the matcher
+        # anchored to the queued question even when its display wording was
+        # normalised differently by hCaptcha.
+        if hint is not None:
+            if matcher is None:
+                matcher = QuestionMatcher(request.question, [hint])
+            if hint not in matcher.matched_families:
+                matcher.matched_families.append(hint)
+                if matcher.family is None:
+                    matcher.family = hint
+                matcher.match_score = max(matcher.match_score, 1.0)
         if matcher and matcher.family:
             log.info(
                 "collect question=%r -> family %s (%s, score %.2f) [%d format family(ies) matched]",
                 request.question[:60], matcher.family["id"], matcher.family["display_text"][:60], matcher.match_score,
                 len(matcher.matched_families),
             )
-
+        # If the requested text matches no known family, fall back to canonical
+        # text matching (or the anchored family's canonical key) so formatting
+        # differences do not drop live challenges.
+        if matcher is not None and hint is not None:
+            for key in family_match_keys(hint):
+                if key and key not in matcher.keys:
+                    matcher.keys.append(key)
+        # Question quota for this job: total was resolved before the job started
+        # (automatic 60 normal / 10 video unless the caller passed an explicit
+        # total), so no per-format adjustment is needed here.
         policy = "off" if request.force else (request.policy or self.settings.solvable_policy)
         if policy not in SOLVABLE_POLICIES:
             policy = "skip_solvable"
@@ -914,12 +1027,28 @@ class Collector:
         tasks: list[CollectedTask] = []
         job_cap = self._job_cap_bytes()
 
-        # One client per concurrent fetch worker. Extra scrapers share the same
-        # persistent Playwright/HSW worker (cheap HCaptchaClient instances).
+        # Per-question caps (one question per job / ZIP):
+        #   * non-video tasks (drag & drop + still area select) <= drag_cap
+        #   * video tasks <= video_cap
+        #   * overall accepted <= total
+        # Defaults: total=60, drag_cap=60 (non-video), video_cap=10. A pure video
+        # question gets total=10 from the orchestrator; an explicit `total` always
+        # wins and stops the job when accepted >= total.
+        drag_cap = min(drag_cap, total)
+        video_cap = min(video_cap, total)
+        progress.total = total
+
+        # One lightweight client per concurrent fetch worker. Extra scrapers
+        # share the HSW Playwright worker pool and the main client's runtime
+        # state (version cache, per-target cooldowns, shared proxy rotation).
         clients: list[HCaptchaClient] = [self.client, *list(request.extra_clients)]
         worker_count = max(1, min(int(request.parallel_workers or 1), 8))
+        clone_fn = getattr(self.client, "clone", None)
         while len(clients) < worker_count:
-            clients.append(HCaptchaClient(self.settings, self.hsw))
+            if callable(clone_fn):
+                clients.append(clone_fn())
+            else:
+                clients.append(HCaptchaClient(self.settings, self.hsw))
         clients = clients[:worker_count]
         worker_count = len(clients)
         progress.workers = worker_count
@@ -1005,9 +1134,9 @@ class Collector:
                     continue
                 tstat = target_stats[target.sitekey]
 
-                delay = random.uniform(self.settings.hcaptcha_min_delay, self.settings.hcaptcha_max_delay)
-                if delay > 0:
-                    await asyncio.sleep(delay)
+                # Per-target request spacing is enforced inside HCaptchaClient
+                # (shared across all parallel workers), so delay starts only
+                # when the target has a free slot.
                 if not job_open():
                     break
                 progress.attempts += 1
@@ -1032,6 +1161,13 @@ class Collector:
                     progress.rate_limited += 1
                     tstat["rate_limited"] += 1
                     tstat["_streak"] += 1
+                    # Shared HCaptchaClient clones already set the per-target
+                    # exponential cooldown; this local guard also pauses any
+                    # worker using a duck-typed/custom client.
+                    local_cooldown[target.sitekey] = max(
+                        local_cooldown.get(target.sitekey, 0.0),
+                        time.monotonic() + min(180.0, 15.0 * (2 ** (tstat["_streak"] - 1))),
+                    )
                 elif status in ("error", "http_error", "config_failed", "preflight_failed", "bad_json"):
                     progress.errors += 1
                     tstat["errors"] += 1
@@ -1057,7 +1193,7 @@ class Collector:
                         challenge.canonical, challenge.request_type, challenge.is_video
                     ):
                         progress.skipped_question += 1
-                    elif challenge.kind == "drag_drop" and counts["drag_drop"] >= drag_cap:
+                    elif challenge.kind in ("drag_drop", "area_select") and counts["drag_drop"] + counts["area_select"] >= drag_cap:
                         progress.skipped_caps += 1
                     elif challenge.kind == "video" and counts["video"] >= video_cap:
                         progress.skipped_caps += 1
@@ -1094,7 +1230,7 @@ class Collector:
                                 reason = ""
                                 if len(tasks) >= total:
                                     reason = "total"
-                                elif challenge.kind == "drag_drop" and counts["drag_drop"] >= drag_cap:
+                                elif challenge.kind in ("drag_drop", "area_select") and counts["drag_drop"] + counts["area_select"] >= drag_cap:
                                     progress.skipped_caps += 1
                                     reason = "cap"
                                 elif challenge.kind == "video" and counts["video"] >= video_cap:
@@ -1201,13 +1337,7 @@ class Collector:
         site_counts: dict[str, int] = {}
         for task in tasks:
             site_counts[task.sitekey] = site_counts.get(task.sitekey, 0) + 1
-        unique_q = len({t.canonical for t in tasks})
-        if unique_q == 1 and tasks:
-            header_head = tasks[0].question
-        elif unique_q > 1:
-            header_head = f"Mixed batch — {unique_q} questions"
-        else:
-            header_head = f"No tasks collected — {request.question or 'mixed batch'}"
+        header_head = tasks[0].question if tasks else f"No tasks collected — {request.question or 'question batch'}"
         preview_header = [
             header_head,
             f"{types_string(tasks)}  •  captured from {_sites_line(site_counts)}",
@@ -1241,13 +1371,7 @@ class Collector:
             site_counts = {}
             for task in tasks:
                 site_counts[task.sitekey] = site_counts.get(task.sitekey, 0) + 1
-            unique_q = len({t.canonical for t in tasks})
-            if unique_q == 1 and tasks:
-                header_head = tasks[0].question
-            elif unique_q > 1:
-                header_head = f"Mixed batch — {unique_q} questions"
-            else:
-                header_head = f"No tasks collected — {request.question or 'mixed batch'}"
+            header_head = tasks[0].question if tasks else f"No tasks collected — {request.question or 'question batch'}"
             preview_header = [
                 header_head,
                 f"{types_string(tasks)}  •  captured from {_sites_line(site_counts)}",

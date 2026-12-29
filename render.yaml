@@ -44,23 +44,35 @@ services:
       - key: SEED_BASELINE
         value: "true"
       - key: AUTO_COLLECT_ON_START
-        value: "true"
+        value: "false"
       - key: AUTO_COLLECT_TOTAL
-        value: "100"
+        value: "60"
       - key: AUTO_COLLECT_DRAG_DROP_CAP
         value: "60"
       - key: AUTO_COLLECT_VIDEO_CAP
         value: "10"
+      - key: HSW_WORKERS
+        value: "2"
+      - key: HSW_HEADLESS_CHANNEL
+        value: chromium-headless-shell
+      - key: HSW_SINGLE_PROCESS
+        value: "true"
+      - key: HSW_RECYCLE_SOLVES
+        value: "25"
+      - key: HSW_RECYCLE_SECONDS
+        value: "600"
       - key: COLLECT_MAX_ATTEMPTS
         value: "2000"
       - key: COLLECT_TIME_LIMIT_SECONDS
         value: "900"
       - key: COLLECT_MAX_TOTAL_MB
         value: "180"
+      - key: COLLECT_WORKERS
+        value: "3"
       - key: SOLVABLE_POLICY
         value: skip_solvable
       - key: SCRAP_WORKERS
-        value: "2"
+        value: "3"
       - key: SCRAP_TIME_LIMIT_SECONDS
         value: "240"
       - key: SCRAP_MAX_ATTEMPTS
@@ -89,7 +101,13 @@ services:
         value: "25"
       - key: PROXY_URLS
         sync: false
+      - key: PROXY_COOLDOWN_SECONDS
+        value: "60"
+      - key: PROXY_MAX_COOLDOWN_SECONDS
+        value: "600"
       - key: TARGETS_JSON
         sync: false
       - key: LOG_LEVEL
         value: INFO
+      - key: APP_VERSION
+        value: "1.6.0"

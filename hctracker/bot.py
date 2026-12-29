@@ -1,4 +1,4 @@
-"""Discord bot: slash commands, persistent collect button, tracker loop, web status."""
+"""Discord bot: slash commands, persistent alert buttons (Solvable / Scrap), tracker loop, web status."""
 
 from __future__ import annotations
 
@@ -18,6 +18,13 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from .batch import (
+    BatchItem,
+    batch_item_request,
+    build_batch_items,
+    describe_batch_item,
+    question_quota,
+)
 from .collector import (
     BatchArtifacts,
     CollectRequest,
@@ -25,6 +32,7 @@ from .collector import (
     JobProgress,
     cleanup_stale_temp,
     counts_line,
+    quota_for_question,
 )
 from .config import Settings, TargetSpec, public_config_summary
 from .hcaptcha import HCaptchaClient
@@ -42,7 +50,12 @@ from .storage import (
     create_storage,
 )
 from .tracker import Tracker
-from .views import CollectQuestionView, SetupReviewView
+from .views import (
+    AlertActionsView,
+    CollectDynamicButton,
+    ModelSolveDynamicButton,
+    SetupReviewView,
+)
 
 log = logging.getLogger("hctracker.bot")
 
@@ -168,7 +181,7 @@ class HCTrackerBot(commands.Bot):
         self.started_at = time.time()
         self.ready_at: float | None = None
         self.storage: BaseStorage | None = None
-        self.hsw = HswWorker()
+        self.hsw = HswWorker(settings.hsw_workers)
         self.client: HCaptchaClient | None = None
         self.collector: Collector | None = None
         self.notifier: Notifier | None = None
@@ -176,7 +189,7 @@ class HCTrackerBot(commands.Bot):
         self.tracker_stop = asyncio.Event()
         self.active_jobs: dict[int, JobHandle] = {}
         self.setup_sessions: dict[str, SetupSession] = {}
-        self._registered_views: set[str] = set()
+        self._queue_tasks: set[asyncio.Task] = set()
         self._bg_started = False
         self._closing = False
         self._tracker_task: asyncio.Task | None = None
@@ -208,14 +221,10 @@ class HCTrackerBot(commands.Bot):
         self.notifier = Notifier(s, self.storage, self.hsw)
         self.tracker = Tracker(s, self.storage, self.client, on_new=self._on_new_challenge)
 
-        # Restore persistent collect buttons for previously discovered families.
-        try:
-            families = await self.storage.list_families(limit=500, include_baseline=False)
-            for fam in families:
-                self.register_family_view(fam["id"])
-            log.info("registered %d persistent collect button(s)", len(self._registered_views))
-        except Exception as exc:
-            log.warning("could not pre-register family buttons: %s", exc)
+        # Persistent alert buttons are dispatched by custom_id templates, so
+        # they work on every alert message without per-family view registration.
+        self.add_dynamic_items(CollectDynamicButton, ModelSolveDynamicButton)
+        log.info("registered persistent alert buttons (Solvable, Scrap)")
 
         for cmd in (
             collect_cmd, scrap_cmd, setup_cmd, status_cmd, newest_cmd, targets_cmd,
@@ -263,13 +272,21 @@ class HCTrackerBot(commands.Bot):
         for handle in list(self.active_jobs.values()):
             if handle.task is not None and not handle.task.done():
                 handle.task.cancel()
-        bg_tasks = [t for t in (self._tracker_task, self._cleanup_task, self._self_ping_task, self._auto_collect_task) if t is not None]
+        bg_tasks = [
+            t
+            for t in (self._tracker_task, self._cleanup_task, self._self_ping_task, self._auto_collect_task)
+            if t is not None
+        ] + list(self._queue_tasks)
         for t in bg_tasks:
             if not t.done():
                 t.cancel()
         pending = list(self.active_jobs.values())
         if bg_tasks or pending:
-            await asyncio.gather(*[t for t in bg_tasks], *[h.task for h in pending if h.task is not None], return_exceptions=True)
+            await asyncio.gather(
+                *bg_tasks,
+                *[h.task for h in pending if h.task is not None],
+                return_exceptions=True,
+            )
         try:
             if self.storage is not None:
                 await self.storage.close()
@@ -317,6 +334,7 @@ class HCTrackerBot(commands.Bot):
             pass
 
     async def _auto_collect(self) -> None:
+        """Startup queue: collect every new/unreviewed question separately (60 / 10 tasks)."""
         s = self.settings
         try:
             # Let the first tracker cycle run first so new-challenge alerts are not delayed.
@@ -341,38 +359,172 @@ class HCTrackerBot(commands.Bot):
             if channel.id in self.active_jobs:
                 log.info("auto batch skipped: a collection is already running in channel %s", channel.id)
                 return
-            if self.collector is None:
+            if self.collector is None or self.storage is None:
                 return
-            req = CollectRequest(
-                total=s.auto_collect_total,
-                drag_drop_cap=s.auto_collect_drag_drop_cap,
-                video_cap=s.auto_collect_video_cap,
+            families = await self.storage.list_families(limit=1000, include_baseline=True)
+            items = build_batch_items(
+                families,
+                include_baseline=False,
+                policy=s.solvable_policy,
+                default=s.auto_collect_total,
+                video_default=s.collect_video_default,
+            )
+            if not items:
+                log.info("auto batch: no new/unreviewed questions to collect")
+                return
+            log.info(
+                "auto batch queued %d question(s): %s",
+                len(items),
+                " | ".join(describe_batch_item(it) for it in items[:12]),
+            )
+            results = await self._run_question_queue(
+                channel,
+                items,
                 origin="auto",
                 requested_by=str(getattr(self.user, "id", "auto")),
-                channel_id=str(channel.id),
+                drag_drop_cap=s.auto_collect_drag_drop_cap,
+                video_cap=s.auto_collect_video_cap,
             )
-            msg = await channel.send("⏳ Auto batch starting (startup batch)…")
-            handle = JobHandle(request=req, channel_id=channel.id, progress_message=msg)
-            self.active_jobs[channel.id] = handle
-            handle.task = asyncio.create_task(self._run_job(handle, channel, msg), name=f"auto-collect-{req.job_id}")
-            handle.task.add_done_callback(self._job_done_callback)
-            log.info("auto batch %s started in channel %s", req.job_id, channel.id)
+            log.info("auto batch finished: %d question(s) processed", len(results))
         except asyncio.CancelledError:
             pass
         except Exception:
             log.exception("auto collect failed to start")
+
+    # ── per-question queue runner ────────────────────────────────────────
+    def _track_queue_task(self, task: asyncio.Task) -> None:
+        self._queue_tasks.add(task)
+        task.add_done_callback(self._queue_tasks.discard)
+
+    async def _wait_channel_free(self, channel_id: int, timeout: float = 300.0) -> bool:
+        waited = 0.0
+        while channel_id in self.active_jobs:
+            if self._closing or self.tracker_stop.is_set() or waited >= timeout:
+                return False
+            await asyncio.sleep(1.0)
+            waited += 1.0
+        return True
+
+    async def _run_question_queue(
+        self,
+        channel: Any,
+        items: list[BatchItem],
+        *,
+        origin: str,
+        requested_by: str | None,
+        force: bool | None = None,
+        sitekey: str | None = None,
+        drag_drop_cap: int | None = None,
+        video_cap: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Run one job per question sequentially; never mixes questions in a ZIP."""
+        results: list[dict[str, Any]] = []
+        total_items = len(items)
+        for idx, item in enumerate(items, 1):
+            if self.tracker_stop.is_set() or self._closing:
+                break
+            if not await self._wait_channel_free(int(channel.id)):
+                log.info("question queue stopped: channel %s stayed busy", channel.id)
+                break
+            req = batch_item_request(
+                item,
+                origin=origin,
+                requested_by=requested_by,
+                channel_id=str(channel.id),
+                force=force,
+                sitekey=sitekey,
+                drag_drop_cap=drag_drop_cap,
+                video_cap=video_cap,
+                parallel_workers=self.settings.collect_workers,
+            )
+            kind = "video question" if item.is_video else "normal question"
+            try:
+                msg = await channel.send(
+                    f"⏳ **Question {idx}/{total_items}** — **{_clip(item.question, 160)}**\n"
+                    f"Collecting **{item.total} tasks** ({kind}) · each question gets its own ZIP set…"
+                )
+            except Exception as exc:
+                log.warning("queue: could not post progress message for %r: %s", item.question[:60], exc)
+                results.append({"question": item.question, "status": "failed", "tasks": 0, "total": item.total})
+                continue
+            handle = JobHandle(request=req, channel_id=channel.id, progress_message=msg)
+            self.active_jobs[channel.id] = handle
+            handle.task = asyncio.create_task(
+                self._run_job(handle, channel, msg), name=f"{origin}-collect-{req.job_id}"
+            )
+            handle.task.add_done_callback(self._job_done_callback)
+            try:
+                await handle.task
+            except asyncio.CancelledError:
+                current = asyncio.current_task()
+                if current is not None and current.cancelling():
+                    # The queue task itself was cancelled (shutdown): cancel the child too.
+                    if handle.task is not None and not handle.task.done():
+                        handle.task.cancel()
+                    raise
+                # `/cancel` cancelled the active question: stop the queue.
+                results.append(
+                    {
+                        "question": item.question,
+                        "status": "cancelled",
+                        "tasks": int(handle.progress.get("accepted") or 0),
+                        "total": item.total,
+                    }
+                )
+                break
+            results.append(
+                {
+                    "question": item.question,
+                    "status": handle.status,
+                    "tasks": int(handle.progress.get("accepted") or 0),
+                    "total": item.total,
+                    "job_id": req.job_id,
+                }
+            )
+            if idx < total_items:
+                await asyncio.sleep(1.5)
+        return results
+
+    async def _run_manual_queue(
+        self,
+        channel: Any,
+        items: list[BatchItem],
+        overview_message: Any,
+        *,
+        requested_by: str | None,
+        force: bool = False,
+        sitekey: str | None = None,
+    ) -> None:
+        try:
+            results = await self._run_question_queue(
+                channel,
+                items,
+                origin="command",
+                requested_by=requested_by,
+                force=bool(force),
+                sitekey=sitekey,
+            )
+            done = sum(1 for r in results if r.get("status") == "done")
+            cancelled = sum(1 for r in results if r.get("status") == "cancelled")
+            failed = sum(1 for r in results if r.get("status") not in ("done", "cancelled"))
+            lines = [
+                f"✅ **Question queue finished** — {done} delivered · {failed} failed · {cancelled} cancelled "
+                f"(of {len(items)} question(s))"
+            ]
+            for r in results:
+                mark = {"done": "✅", "cancelled": "🛑"}.get(r.get("status"), "❌")
+                lines.append(
+                    f"{mark} {_clip(r.get('question'), 110)} — {r.get('tasks', 0)}/{r.get('total', 0)} task(s)"
+                )
+            await self._safe_edit(overview_message, "\n".join(lines))
+        except asyncio.CancelledError:
+            await self._safe_edit(overview_message, "🛑 Question queue cancelled; temp files deleted.")
 
     # ── notifier / views ─────────────────────────────────────────────────
     async def _on_new_challenge(self, family: dict[str, Any], challenge: Any, result: Any = None) -> int:
         if self.notifier is None:
             return 0
         return await self.notifier.notify_new(self, family, challenge, result)
-
-    def register_family_view(self, family_id: str) -> None:
-        if family_id in self._registered_views:
-            return
-        self.add_view(CollectQuestionView(self, family_id))
-        self._registered_views.add(family_id)
 
     # ── job plumbing ─────────────────────────────────────────────────────
     def _job_done_callback(self, task: asyncio.Task) -> None:
@@ -482,8 +634,9 @@ class HCTrackerBot(commands.Bot):
             handle.status = "done"
             counts = counts_line(artifacts.progress.get("counts", {})) if artifacts.tasks else "no tasks"
             summary = (
-                f"✅ Batch `{artifacts.job_id}` delivered: {len(artifacts.tasks)} task(s) "
-                f"in {len(artifacts.parts)} ZIP part(s) — {counts}. "
+                f"✅ **Question collected** — `{artifacts.job_id}` delivered: {len(artifacts.tasks)} "
+                f"task(s) in {len(artifacts.parts)} ZIP part(s) — {counts}.\n"
+                f"question: {_clip(handle.request.question, 180)}\n"
                 f"Temp media, ZIP parts and preview deleted."
             )
             await self._safe_edit(progress_msg, summary)
@@ -543,12 +696,87 @@ class HCTrackerBot(commands.Bot):
                 "A collection is already running in this channel. Use `/cancel` first.", ephemeral=True
             )
             return
+        question = str(family.get("display_text") or "").strip()
+        if not question:
+            raws = family.get("raw_questions") or []
+            question = str(raws[0]).strip() if raws else ""
+        if not question:
+            await interaction.response.send_message("That challenge has no question text stored.", ephemeral=True)
+            return
+        quota = question_quota(family)  # 60 tasks normal questions, 10 tasks video questions
+        # Explicit Scrap click: collect this one question with its quota. Policy
+        # still applies, so variants marked Solvable are skipped (never scraped).
         req = CollectRequest(
-            total=self.settings.collect_total_default,
-            question=family.get("display_text") or "",
+            total=quota,
+            question=question,
+            family_id=family_id,
             origin="button",
+            parallel_workers=self.settings.collect_workers,
         )
         await self.start_interaction_job(interaction, req)
+
+    async def handle_model_solvable_button(
+        self, interaction: discord.Interaction, family_id: str, variant_key: str
+    ) -> None:
+        """Mark one question+variant as solvable from a new-challenge alert (does not scrape)."""
+        if not self._is_action_authorized(interaction):
+            await self._deny(interaction)
+            return
+        if self.storage is None:
+            await interaction.response.send_message("Bot is still starting; try again shortly.", ephemeral=True)
+            return
+        try:
+            family = await self.storage.set_variant_solvable(
+                family_id, variant_key, True, str(interaction.user.id)
+            )
+        except Exception as exc:
+            log.exception("saving solvable decision failed: %s", exc)
+            await interaction.response.send_message(
+                f"Could not save the decision: {type(exc).__name__}: {_clip(exc, 200)}", ephemeral=True
+            )
+            return
+        if family is None:
+            await interaction.response.send_message(
+                "That challenge is not in the database anymore.", ephemeral=True
+            )
+            return
+        state = family_review_state(family)
+        embed = None
+        message = interaction.message
+        if message is not None and getattr(message, "embeds", None):
+            try:
+                embed = message.embeds[0].copy()
+                embed.color = 0x22C55E
+                embed.add_field(
+                    name="Review saved",
+                    value=_clip(
+                        f"**Solvable** — <@{interaction.user.id}>\n"
+                        f"Variant `{variant_key}` is marked model-solvable and will be skipped "
+                        f"(question state: **{state}**). Nothing was scraped. Prefer changing it? "
+                        "Use `/setup` (or `/collect … force:true`).",
+                        1024,
+                    ),
+                    inline=False,
+                )
+            except Exception:
+                log.debug("could not copy alert embed", exc_info=True)
+                embed = None
+        view = AlertActionsView(family_id, variant_key, model_solved=True)
+        try:
+            if embed is not None:
+                await interaction.response.edit_message(embed=embed, view=view)
+            else:
+                await interaction.response.edit_message(view=view)
+        except Exception as exc:
+            log.debug("alert message edit failed: %s", exc)
+            try:
+                if not interaction.response.is_done():
+                    await interaction.response.send_message(
+                        f"Saved: solvable — variant `{variant_key}` (question state: {state}). Nothing scraped.",
+                        ephemeral=True,
+                    )
+            except Exception:
+                pass
 
     # ── /setup review flow ───────────────────────────────────────────────
     def _setup_summary_text(self, session: SetupSession) -> str:
@@ -559,8 +787,8 @@ class HCTrackerBot(commands.Bot):
             )
         lines.append("")
         lines.append(
-            f"Policy `{self.settings.solvable_policy}`: variants marked “model can solve” are skipped by auto batches, "
-            "collect buttons, `/collect` and `/scrap` (pass `force:true` to override)."
+            f"Policy `{self.settings.solvable_policy}`: variants marked “solvable” are skipped by policy-bound jobs; "
+            "the **Scrap** button, `/collect` and `/scrap` collect them only with `force:true`."
         )
         lines.append(
             "Variants marked “cannot solve” and all unreviewed / new variants keep being collected. "
@@ -677,6 +905,11 @@ class HCTrackerBot(commands.Bot):
             "hcaptcha": {
                 "version": self.client.cached_version() if self.client else "",
                 "hsw": self.hsw.stats(),
+                "proxy_stats": (
+                    self.client.proxy_snapshot()
+                    if self.client
+                    else {"total": len(s.proxy_urls), "cooling_down": 0, "failures": 0, "successes": 0}
+                ),
             },
             "tracker": self.tracker.state.as_dict() if self.tracker else {"enabled": s.tracker_enabled, "running": False},
             "collector": {
@@ -780,11 +1013,13 @@ class HCTrackerBot(commands.Bot):
         coll_val += (
             f"\nupload limit {s.discord_upload_limit_mb:g} MB/part · max {s.discord_max_zip_parts} parts · "
             f"solvable policy **{s.solvable_policy}**\n"
-            f"auto start batch **{s.auto_collect_on_start}** ({s.auto_collect_total} tasks, drag cap {s.auto_collect_drag_drop_cap}, video cap {s.auto_collect_video_cap})"
+            f"auto start queue **{s.auto_collect_on_start}** — new/unreviewed questions only, one ZIP set each "
+            f"({s.auto_collect_total} tasks normal / {s.collect_video_default} tasks video)"
         )
 
         hsw_val = (
-            f"api version `{snap['hcaptcha'].get('version') or '?'}` · solves {hsw.get('solves', 0)} · "
+            f"api version `{snap['hcaptcha'].get('version') or '?'}` · "
+            f"{hsw.get('workers', 1)} thread(s) `{hsw.get('launch_mode') or '?'}` · solves {hsw.get('solves', 0)} · "
             f"errors {hsw.get('solve_errors', 0)} · restarts {hsw.get('restarts', 0)} · "
             f"last solve {hsw.get('last_solve_seconds', 0)}s · video frames {hsw.get('video_frames', 0)}"
         )
@@ -856,19 +1091,22 @@ def _bot(interaction: discord.Interaction) -> HCTrackerBot:
     return interaction.client  # type: ignore[return-value]
 
 
-@app_commands.command(name="collect", description="Scrape hCaptcha tasks and send them as ZIP parts (auto-deleted after send)")
+@app_commands.command(
+    name="collect",
+    description="Collect one question as per-question ZIPs, or queue new/unreviewed questions",
+)
 @app_commands.describe(
-    total="Number of tasks to collect (default 100, max 300)",
-    question="Collect only this question (fuzzy match). Leave empty for a mixed batch.",
-    drag_drop_cap="Mixed batch default 60. Question batches default to total unless set here.",
-    video_cap="Mixed batch default 10. Question batches default to total unless set here.",
+    question="Question to collect. Empty = queue only new/unreviewed questions (one ZIP set per question)",
+    total="Tasks for this question (default 60 normal / 10 video; max 300; only with question)",
+    drag_drop_cap="Optional non-video task cap for this question (default 60)",
+    video_cap="Optional video task cap for this question (default 10)",
     sitekey="Restrict collection to one configured sitekey (optional)",
     force="Collect even variants marked model-solvable (bypasses SOLVABLE_POLICY for this job)",
 )
 async def collect_cmd(
     interaction: discord.Interaction,
-    total: Optional[int] = None,
     question: Optional[str] = None,
+    total: Optional[int] = None,
     drag_drop_cap: Optional[int] = None,
     video_cap: Optional[int] = None,
     sitekey: Optional[str] = None,
@@ -878,8 +1116,10 @@ async def collect_cmd(
     if not bot._is_action_authorized(interaction):
         await bot._deny(interaction)
         return
-    total_v = bot.settings.collect_total_default if total is None else int(total)
-    if total_v < 1 or total_v > 300:
+    if bot.storage is None or bot.collector is None:
+        await interaction.response.send_message("Bot is still starting; try again shortly.", ephemeral=True)
+        return
+    if total is not None and (total < 1 or total > 300):
         await interaction.response.send_message("total must be between 1 and 300.", ephemeral=True)
         return
     if drag_drop_cap is not None and (drag_drop_cap < 0 or drag_drop_cap > 300):
@@ -903,14 +1143,89 @@ async def collect_cmd(
                 "That sitekey is disabled in TARGETS. Enable it first or omit `sitekey`.", ephemeral=True
             )
             return
+    channel = interaction.channel
+    if channel is None:
+        await interaction.response.send_message("This channel is not available.", ephemeral=True)
+        return
+
+    if q is None:
+        # No question = auto queue of new/unreviewed questions, never a mixed ZIP.
+        if total is not None or drag_drop_cap is not None or video_cap is not None:
+            await interaction.response.send_message(
+                "`total`, `drag_drop_cap` and `video_cap` apply only when `question` is given. "
+                "The auto queue collects each new/unreviewed question separately with 60 tasks "
+                "(normal) or 10 tasks (video).",
+                ephemeral=True,
+            )
+            return
+        if channel.id in bot.active_jobs:
+            await interaction.response.send_message(
+                "A collection is already running in this channel. Use `/cancel` first.", ephemeral=True
+            )
+            return
+        families = await bot.storage.list_families(limit=1000, include_baseline=True)
+        items = build_batch_items(
+            families,
+            include_baseline=False,
+            policy=bot.settings.solvable_policy,
+            default=bot.settings.collect_total_default,
+            video_default=bot.settings.collect_video_default,
+        )
+        if not items:
+            await interaction.response.send_message(
+                "No new/unreviewed questions are queued right now. Pass `question` to collect a specific question.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer(thinking=True)
+        overview = await interaction.original_response()
+        lines = [
+            f"📋 **Queued {len(items)} new/unreviewed question(s)** — each question is collected separately "
+            f"(own ZIP set, own info.json):"
+        ]
+        for i, it in enumerate(items[:15], 1):
+            lines.append(
+                f"{i}. {_clip(it.question, 120)} — {it.total} tasks · {'video' if it.is_video else 'normal'} · {it.state}"
+            )
+        if len(items) > 15:
+            lines.append(f"… +{len(items) - 15} more")
+        lines.append("Collection runs sequentially; progress for each question appears below.")
+        try:
+            await interaction.edit_original_response(content=_clip("\n".join(lines), 1950))
+        except Exception as exc:
+            log.debug("queue overview edit failed: %s", exc)
+        task = asyncio.create_task(
+            bot._run_manual_queue(
+                channel,
+                items,
+                overview,
+                requested_by=str(interaction.user.id),
+                force=bool(force),
+                sitekey=sk,
+            ),
+            name="collect-question-queue",
+        )
+        bot._track_queue_task(task)
+        return
+
+    families = await bot.storage.list_families(limit=1000, include_baseline=True)
+    quota, family = quota_for_question(
+        q,
+        families,
+        default=bot.settings.collect_total_default,
+        video_default=bot.settings.collect_video_default,
+    )
+    total_v = quota if total is None else int(total)
     req = CollectRequest(
         total=total_v,
         question=q,
+        family_id=(family or {}).get("id"),
         sitekey=sk,
         drag_drop_cap=drag_drop_cap,
         video_cap=video_cap,
         origin="command",
         force=bool(force),
+        parallel_workers=bot.settings.collect_workers,
     )
     await bot.start_interaction_job(interaction, req)
 
@@ -1007,8 +1322,8 @@ async def scrap_cmd(
         ref_bytes = compressed.data
         ref_name = reference.filename or "reference"
 
-    workers = max(2, int(s.scrap_workers))
-    extra_clients = [HCaptchaClient(s, bot.hsw) for _ in range(workers - 1)]
+    workers = min(8, max(2, int(s.scrap_workers)))
+    extra_clients = [bot.client.clone() for _ in range(workers - 1)]
     req = CollectRequest(
         total=int(tasks),
         question=q,
@@ -1241,7 +1556,11 @@ async def subscribe_cmd(interaction: discord.Interaction) -> None:
     msg = f"✅ This channel (`{cid}`) is subscribed to new-challenge alerts."
     if already:
         msg += "\nIt is also the default `DISCORD_CHANNEL_ID`, so alerts already went here."
-    msg += "\nNew alerts include a preview image and a one-click “Collect 100 of this question” button."
+    msg += (
+        "\nNew alerts are sent as embeds with a preview image and two buttons: "
+        "**Solvable** (mark model-solvable, nothing scraped) and **Scrap** "
+        "(collect now: 60 tasks, or 10 for video questions)."
+    )
     await interaction.response.send_message(msg, ephemeral=True)
 
 
