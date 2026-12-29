@@ -140,7 +140,7 @@ class Settings:
     targets: list[TargetSpec] = field(default_factory=list)
     # Misc
     log_level: str = "INFO"
-    app_version: str = "1.6.0"
+    app_version: str = "1.6.1"
 
     @property
     def upload_limit_bytes(self) -> int:
@@ -275,7 +275,7 @@ def load_settings(env_file: str | Path = ".env") -> Settings:
         max_media_file_bytes=max(200_000, _env_int("MAX_MEDIA_FILE_BYTES", 5_000_000)),
         targets=_parse_targets(),
         log_level=os.environ.get("LOG_LEVEL", "INFO").upper(),
-        app_version=os.environ.get("APP_VERSION", "1.6.0").strip() or "1.6.0",
+        app_version=os.environ.get("APP_VERSION", "1.6.1").strip() or "1.6.1",
     )
     if s.hcaptcha_max_delay < s.hcaptcha_min_delay:
         s.hcaptcha_max_delay = s.hcaptcha_min_delay

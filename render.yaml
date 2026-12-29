@@ -110,4 +110,4 @@ services:
       - key: LOG_LEVEL
         value: INFO
       - key: APP_VERSION
-        value: "1.6.0"
+        value: "1.6.1"

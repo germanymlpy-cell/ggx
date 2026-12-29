@@ -669,6 +669,18 @@ def build_batch_preview(
 
 # ── message composition ──────────────────────────────────────────────────
 
+COLOR_COLLECT_DONE = 0x22C55E  # green — full collection delivered
+COLOR_COLLECT_PARTIAL = 0xF59E0B  # amber — stopped before the quota
+COLOR_COLLECT_EMPTY = 0xEF4444  # red — nothing collected
+COLOR_COLLECT_ZIPS = 0x0EA5E9  # sky — extra ZIP part messages
+
+
+def _clip_text(value: Any, limit: int = 1024) -> str:
+    s = str(value if value is not None else "")
+    if len(s) <= limit:
+        return s
+    return s[: max(0, limit - 1)] + "…"
+
 
 def _sites_line(site_counts: dict[str, int]) -> str:
     ordered = sorted(site_counts.items(), key=lambda kv: (-kv[1], kv[0]))
@@ -719,10 +731,17 @@ def compose_messages(
     skipped_tasks: int = 0,
     reference_summary: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Build Discord message payloads (content + file paths)."""
+    """Build Discord message payloads (content fallback + embed + file paths)."""
     total_requested = request.effective_total()
     if not tasks:
         q_line = request.question or "(no question given)"
+        attempts_line = (
+            f"attempts: {progress.get('attempts', 0)} · autopass {progress.get('autopass', 0)} · "
+            f"no-challenge {progress.get('no_challenge', 0)} · ignored type {progress.get('ignored_type', 0)} · "
+            f"skipped question {progress.get('skipped_question', 0)} · skipped solvable {progress.get('skipped_policy', 0)} · "
+            f"rate-limited {progress.get('rate_limited', 0)} · errors {progress.get('errors', 0)} · "
+            f"download failed {progress.get('download_failed', 0)}"
+        )
         lines = [
             "**hCaptcha collection finished with no tasks**",
             f"question: {q_line}",
@@ -731,13 +750,7 @@ def compose_messages(
         ]
         if reference_summary:
             lines.append(reference_line(reference_summary))
-        lines.append(
-            f"attempts: {progress.get('attempts', 0)} · autopass {progress.get('autopass', 0)} · "
-            f"no-challenge {progress.get('no_challenge', 0)} · ignored type {progress.get('ignored_type', 0)} · "
-            f"skipped question {progress.get('skipped_question', 0)} · skipped solvable {progress.get('skipped_policy', 0)} · "
-            f"rate-limited {progress.get('rate_limited', 0)} · errors {progress.get('errors', 0)} · "
-            f"download failed {progress.get('download_failed', 0)}"
-        )
+        lines.append(attempts_line)
         if reference_summary:
             lines.append(
                 f"reference image match: {progress.get('reference_checked', 0)} task image(s) checked, "
@@ -745,7 +758,43 @@ def compose_messages(
             )
         lines.append("Run `/collect` or `/scrap` again in a moment (or enable proxies / raise the time limit).")
         files = [preview_path] if preview_path and preview_path.is_file() else []
-        return [{"content": _truncate_content(lines), "files": files}]
+        embed: dict[str, Any] = {
+            "title": "⚠️ hCaptcha collection finished with no tasks",
+            "color": COLOR_COLLECT_EMPTY,
+            "description": f"**{_clip_text(q_line, 400)}**",
+            "fields": [
+                {
+                    "name": "Type",
+                    "value": "none captured (only image_drag_drop and image_label_area_select are collected)",
+                    "inline": False,
+                },
+                {
+                    "name": "Captured from",
+                    "value": _clip_text(request.sitekey or "all enabled targets"),
+                    "inline": True,
+                },
+                {"name": "Attempts", "value": _clip_text(attempts_line), "inline": False},
+            ],
+            "footer": {
+                "text": _clip_text(
+                    f"job {request.job_id} · one question per ZIP set · nothing was uploaded", 2048
+                )
+            },
+        }
+        if reference_summary:
+            embed["fields"].append(
+                {"name": "Reference", "value": _clip_text(reference_line(reference_summary)), "inline": False}
+            )
+        embed["fields"].append(
+            {
+                "name": "Next",
+                "value": "Run `/collect` or `/scrap` again in a moment (or enable proxies / raise the time limit).",
+                "inline": False,
+            }
+        )
+        if files:
+            embed["image"] = {"url": f"attachment://{files[0].name}"}
+        return [{"content": _truncate_content(lines), "embed": embed, "files": files}]
 
     included_counts = count_kinds(tasks)
     site_counts: dict[str, int] = {}
@@ -755,9 +804,11 @@ def compose_messages(
     sites = _sites_line(site_counts)
     n = len(tasks)
     incomplete = n < total_requested
-    tasks_line = f"tasks: {n}/{total_requested}" + (" (stopped early)" if incomplete else "") + f"  •  {counts_line(included_counts)}"
+    counts_txt = counts_line(included_counts)
+    tasks_line = f"tasks: {n}/{total_requested}" + (" (stopped early)" if incomplete else "") + f"  •  {counts_txt}"
     zip_bytes = sum(p.size_bytes for p in parts)
-    zip_line = f"zips: {len(parts)} ZIP part(s), {zip_bytes / (1024 * 1024):.1f} MB" + (
+    zip_mb = zip_bytes / (1024 * 1024)
+    zip_line = f"zips: {len(parts)} ZIP part(s), {zip_mb:.1f} MB" + (
         f"  •  {skipped_tasks} task(s) skipped while packing" if skipped_tasks else ""
     )
 
@@ -766,7 +817,7 @@ def compose_messages(
     header_lines = [
         question_title,
         f"{type_str}  •  captured from {sites}",
-        f"{header_tail}  •  {counts_line(included_counts)}",
+        f"{header_tail}  •  {counts_txt}",
     ]
     if reference_summary:
         header_lines.append(reference_line(reference_summary))
@@ -784,16 +835,18 @@ def compose_messages(
     lines.append(zip_line)
     if preview_path is not None:
         lines.append("preview: contact sheet attached (first tasks of this question)")
+    early_note = ""
     if incomplete:
         extra = ""
         if progress.get("skipped_policy"):
             extra += f", skipped model-solvable {progress.get('skipped_policy')}"
         if reference_summary:
             extra += f", reference checked {progress.get('reference_checked', 0)} / rejected {progress.get('reference_rejected', 0)}"
-        lines.append(
-            f"note: stopped early (attempts {progress.get('attempts', 0)}, rate-limited {progress.get('rate_limited', 0)}, "
+        early_note = (
+            f"Stopped early (attempts {progress.get('attempts', 0)}, rate-limited {progress.get('rate_limited', 0)}, "
             f"errors {progress.get('errors', 0)}{extra}) — rerun the command to top up."
         )
+        lines.append(f"note: {early_note}")
 
     messages: list[dict[str, Any]] = []
     zip_paths = [p.path for p in parts]
@@ -805,7 +858,42 @@ def compose_messages(
     first_zips = zip_paths[:remaining_slots]
     rest_zips = zip_paths[remaining_slots:]
     first_files.extend(first_zips)
-    messages.append({"content": _truncate_content(lines), "files": first_files})
+
+    # Rich result embed (same visual language as the new-challenge alerts).
+    archives_txt = f"{len(parts)} ZIP part(s) · {zip_mb:.1f} MB"
+    if skipped_tasks:
+        archives_txt += f" · {skipped_tasks} task(s) skipped while packing"
+    embed = {
+        "title": "⚠️ hCaptcha question collected — stopped early" if incomplete else "✅ hCaptcha question collected",
+        "color": COLOR_COLLECT_PARTIAL if incomplete else COLOR_COLLECT_DONE,
+        "description": f"**{_clip_text(question_title, 400)}**",
+        "fields": [
+            {"name": "Type", "value": _clip_text(type_str), "inline": True},
+            {"name": "Captured from", "value": _clip_text(sites), "inline": True},
+            {
+                "name": "Tasks",
+                "value": _clip_text(
+                    f"{n}/{total_requested}" + (" (stopped early)" if incomplete else "") + f"\n{counts_txt}"
+                ),
+                "inline": True,
+            },
+            {"name": "Archives", "value": _clip_text(archives_txt), "inline": False},
+        ],
+        "footer": {
+            "text": _clip_text(
+                f"job {request.job_id} · one question per ZIP set · temp files deleted after send", 2048
+            )
+        },
+    }
+    if reference_summary:
+        embed["fields"].append(
+            {"name": "Reference", "value": _clip_text(reference_line(reference_summary)), "inline": False}
+        )
+    if incomplete and early_note:
+        embed["fields"].append({"name": "Note", "value": _clip_text(early_note), "inline": False})
+    if first_files and preview_path is not None and first_files[0] == preview_path:
+        embed["image"] = {"url": f"attachment://{preview_path.name}"}
+    messages.append({"content": _truncate_content(lines), "embed": embed, "files": first_files})
 
     sent_zips = len(first_zips)
     while rest_zips:
@@ -814,9 +902,23 @@ def compose_messages(
         start = sent_zips + 1
         end = sent_zips + len(chunk)
         content = f"**Question `{request.job_id}` — ZIP parts {start}–{end} of {len(zip_paths)}**"
+        chunk_mb = 0.0
+        for zpath in chunk:
+            try:
+                chunk_mb += zpath.stat().st_size / (1024 * 1024)
+            except OSError:
+                pass
         if len(chunk) == 1:
-            content += f"  •  {chunk[0].stat().st_size / (1024 * 1024):.1f} MB"
-        messages.append({"content": content, "files": chunk})
+            content += f"  •  {chunk_mb:.1f} MB"
+        part_embed = {
+            "title": f"📦 ZIP parts {start}–{end} of {len(zip_paths)}",
+            "color": COLOR_COLLECT_ZIPS,
+            "description": _clip_text(
+                f"**{question_title}**\njob `{request.job_id}` · {chunk_mb:.1f} MB in this message", 4096
+            ),
+            "footer": {"text": "one question per ZIP set · temp files deleted after send"},
+        }
+        messages.append({"content": content, "embed": part_embed, "files": chunk})
         sent_zips += len(chunk)
     return messages
 
@@ -1344,19 +1446,32 @@ class Collector:
             f"{len(tasks)}/{total} tasks  •  {counts_line(included_counts)}",
         ]
         preview_path = job_dir / "preview.jpg"
-        try:
-            build_batch_preview(job_dir, tasks, preview_header, self.hsw, preview_path)
-        except Exception as exc:
-            log.warning("batch preview failed: %s", exc)
+
+        def render_preview(current_tasks: list[CollectedTask], header: list[str]) -> None:
+            # Runs in a worker thread (video frame extraction + PIL rendering can
+            # take seconds); the event loop must stay free for Discord interactions.
             try:
-                preview_path.write_bytes(make_contact_sheet(preview_header, []))
-            except Exception:
-                preview_path = None  # type: ignore[assignment]
+                build_batch_preview(job_dir, current_tasks, header, self.hsw, preview_path)
+            except Exception as exc:
+                log.warning("batch preview failed: %s", exc)
+                try:
+                    preview_path.write_bytes(make_contact_sheet(header, []))
+                except Exception as exc2:
+                    log.warning("preview header card failed: %s", exc2)
+                    raise
+
+        try:
+            await asyncio.to_thread(render_preview, tasks, preview_header)
+        except Exception:
+            preview_path = None  # type: ignore[assignment]
 
         def build_info(included: list[CollectedTask], groups: list[list[CollectedTask]], part_no: int, total_parts: int) -> dict[str, Any]:
             return _build_info_json(included, groups, part_no, total_parts, request)
 
-        parts, included_tasks, skipped_pack = pack_tasks_into_zips(
+        # Zipping 60 tasks can take several seconds of CPU/disk work: run it off
+        # the event loop so button clicks, slash commands and heartbeats stay responsive.
+        parts, included_tasks, skipped_pack = await asyncio.to_thread(
+            pack_tasks_into_zips,
             job_dir,
             tasks,
             upload_limit_bytes=self.settings.upload_limit_bytes,
@@ -1378,7 +1493,7 @@ class Collector:
                 f"{len(tasks)}/{total} tasks  •  {counts_line(included_counts)}",
             ]
             try:
-                build_batch_preview(job_dir, tasks, preview_header, self.hsw, preview_path)
+                await asyncio.to_thread(render_preview, tasks, preview_header)
             except Exception:
                 pass
 
@@ -1432,7 +1547,16 @@ class Collector:
                     if p.is_file():
                         files.append(discord.File(str(p), filename=p.name))
                 try:
-                    sent.append(await channel.send(content=msg["content"], files=files))
+                    embed = None
+                    if msg.get("embed"):
+                        try:
+                            embed = discord.Embed.from_dict(msg["embed"])
+                        except Exception as exc:
+                            log.debug("delivery embed payload invalid; falling back to text: %s", exc)
+                    if embed is not None:
+                        sent.append(await channel.send(embed=embed, files=files))
+                    else:
+                        sent.append(await channel.send(content=msg["content"], files=files))
                 finally:
                     for f in files:
                         try:

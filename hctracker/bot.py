@@ -161,6 +161,40 @@ class JobHandle:
         }
 
 
+def collection_summary_embed(handle: JobHandle, artifacts: BatchArtifacts) -> discord.Embed:
+    """Final status embed that replaces the plain-text progress message."""
+    req = handle.request
+    total = req.effective_total()
+    n = len(artifacts.tasks)
+    counts_txt = counts_line(artifacts.progress.get("counts") or {}) if n else "no tasks"
+    zip_mb = sum(p.size_bytes for p in artifacts.parts) / (1024 * 1024)
+    partial = n < total
+    embed = discord.Embed(
+        title="⚠️ Question collected — stopped early" if partial else "✅ Question collected",
+        description=f"**{_clip(req.question, 350)}**",
+        color=0xF59E0B if partial else 0x22C55E,
+        timestamp=datetime.now(timezone.utc),
+    )
+    embed.add_field(name="Tasks", value=_clip(f"{n}/{total}\n{counts_txt}", 1024), inline=True)
+    embed.add_field(
+        name="Archives",
+        value=_clip(f"{len(artifacts.parts)} ZIP part(s) · {zip_mb:.1f} MB\n{len(artifacts.messages)} message(s)", 1024),
+        inline=True,
+    )
+    embed.add_field(
+        name="Run",
+        value=_clip(
+            f"{artifacts.progress.get('attempts', 0)} attempts · {artifacts.progress.get('elapsed', 0)}s\n"
+            f"job `{artifacts.job_id}`",
+            1024,
+        ),
+        inline=True,
+    )
+    embed.add_field(name="Cleanup", value="Temp media, ZIP parts and preview deleted.", inline=False)
+    embed.set_footer(text="one question per ZIP set · result with preview and ZIPs posted below")
+    return embed
+
+
 @dataclass
 class SetupSession:
     id: str
@@ -533,15 +567,88 @@ class HCTrackerBot(commands.Bot):
         except (asyncio.CancelledError, Exception):
             pass
 
-    async def _safe_edit(self, message: Any, content: str) -> None:
+    async def _safe_edit(self, message: Any, content: str | None = None, *, embed: Any = None) -> None:
         if message is None:
             return
         try:
-            await message.edit(content=_clip(content, 1950))
+            if embed is not None:
+                await message.edit(content=None, embed=embed)
+            else:
+                await message.edit(content=_clip(content or "", 1950))
         except discord.NotFound:
             pass
         except Exception as exc:
             log.debug("message edit failed: %s", exc)
+
+    # ── interaction acknowledgement helpers ──────────────────────────────
+    # Discord only gives a bot 3 seconds to acknowledge an interaction.
+    # Slow DB queries / Mongo reconnects / CPU-heavy work must never happen
+    # before the ACK, otherwise the user sees
+    # "The application didn't respond in time".
+
+    async def _defer_thinking(self, interaction: discord.Interaction) -> bool:
+        """Acknowledge with a 'thinking…' message (new message people can see)."""
+        if interaction.response.is_done():
+            return True
+        try:
+            await interaction.response.defer(thinking=True)
+            return True
+        except discord.InteractionResponded:
+            return True
+        except Exception as exc:
+            log.warning("could not acknowledge interaction: %s", exc)
+            return False
+
+    async def _defer_update(self, interaction: discord.Interaction) -> bool:
+        """Acknowledge a component click in place (used when editing the clicked message)."""
+        if interaction.response.is_done():
+            return True
+        try:
+            await interaction.response.defer(thinking=False)
+            return True
+        except discord.InteractionResponded:
+            return True
+        except Exception as exc:
+            log.warning("could not acknowledge interaction update: %s", exc)
+            return False
+
+    async def _defer_ephemeral(self, interaction: discord.Interaction) -> bool:
+        """Acknowledge with an ephemeral 'thinking…' message (slash commands)."""
+        if interaction.response.is_done():
+            return True
+        try:
+            await interaction.response.defer(thinking=True, ephemeral=True)
+            return True
+        except discord.InteractionResponded:
+            return True
+        except Exception as exc:
+            log.warning("could not acknowledge interaction: %s", exc)
+            return False
+
+    async def _ephemeral(self, interaction: discord.Interaction, text: str) -> None:
+        """Send an ephemeral message whether or not the interaction was acknowledged."""
+        msg = _clip(text, 1900)
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(msg, ephemeral=True)
+        except Exception:
+            log.debug("ephemeral reply failed", exc_info=True)
+
+    async def _fail_thinking(self, interaction: discord.Interaction, text: str) -> None:
+        """Ephemeral error after a 'thinking…' defer; removes the placeholder first."""
+        if not interaction.response.is_done():
+            await self._ephemeral(interaction, text)
+            return
+        try:
+            await interaction.delete_original_response()
+        except Exception:
+            pass
+        try:
+            await interaction.followup.send(_clip(text, 1900), ephemeral=True)
+        except Exception:
+            log.debug("ephemeral followup failed", exc_info=True)
 
     def _is_action_authorized(self, interaction: discord.Interaction) -> bool:
         owner = self.settings.discord_owner_id.strip()
@@ -557,41 +664,41 @@ class HCTrackerBot(commands.Bot):
             "You are not authorized to use this bot. "
             "Set DISCORD_OWNER_ID to your Discord user ID (or, if unset, you need Manage Server permission)."
         )
-        try:
-            if interaction.response.is_done():
-                await interaction.followup.send(msg, ephemeral=True)
-            else:
-                await interaction.response.send_message(msg, ephemeral=True)
-        except Exception:
-            pass
+        await self._ephemeral(interaction, msg)
 
     async def start_interaction_job(self, interaction: discord.Interaction, request: CollectRequest) -> JobHandle | None:
         channel = interaction.channel
         if channel is None or self.collector is None:
-            if not interaction.response.is_done():
-                await interaction.response.send_message("This channel is not available.", ephemeral=True)
+            if interaction.response.is_done():
+                await self._fail_thinking(interaction, "This channel is not available.")
+            else:
+                await self._ephemeral(interaction, "This channel is not available.")
             return None
         existing = self.active_jobs.get(channel.id)
         if existing is not None:
             text = f"A collection is already running in this channel (job `{existing.request.job_id}`). Use `/cancel` first."
-            if not interaction.response.is_done():
-                await interaction.response.send_message(text, ephemeral=True)
+            if interaction.response.is_done():
+                await self._fail_thinking(interaction, text)
             else:
-                await interaction.followup.send(text, ephemeral=True)
+                await self._ephemeral(interaction, text)
             return None
-        if not interaction.response.is_done():
-            await interaction.response.defer(thinking=True)
+        # Acknowledge BEFORE any slow work so Discord never shows
+        # "The application didn't respond in time".
+        if not await self._defer_thinking(interaction):
+            return None
         # Re-check after deferring to close the race between two quick clicks.
         existing = self.active_jobs.get(channel.id)
         if existing is not None:
-            try:
-                await interaction.followup.send(
-                    f"A collection is already running in this channel (job `{existing.request.job_id}`).", ephemeral=True
-                )
-            except Exception:
-                pass
+            await self._fail_thinking(
+                interaction,
+                f"A collection is already running in this channel (job `{existing.request.job_id}`).",
+            )
             return None
-        progress_msg = await interaction.original_response()
+        try:
+            progress_msg = await interaction.original_response()
+        except Exception as exc:
+            log.warning("could not fetch interaction original response: %s", exc)
+            return None
         request.channel_id = str(channel.id)
         request.requested_by = str(interaction.user.id)
         handle = JobHandle(request=request, channel_id=channel.id, progress_message=progress_msg)
@@ -632,14 +739,8 @@ class HCTrackerBot(commands.Bot):
                 artifacts.cleanup()
             artifacts.cleanup()  # idempotent; ensure temp files are gone even if deliver was cancelled
             handle.status = "done"
-            counts = counts_line(artifacts.progress.get("counts", {})) if artifacts.tasks else "no tasks"
-            summary = (
-                f"✅ **Question collected** — `{artifacts.job_id}` delivered: {len(artifacts.tasks)} "
-                f"task(s) in {len(artifacts.parts)} ZIP part(s) — {counts}.\n"
-                f"question: {_clip(handle.request.question, 180)}\n"
-                f"Temp media, ZIP parts and preview deleted."
-            )
-            await self._safe_edit(progress_msg, summary)
+            summary_embed = collection_summary_embed(handle, artifacts)
+            await self._safe_edit(progress_msg, embed=summary_embed)
             try:
                 await self.storage.add_batch_record(artifacts.summary_record("delivered", str(channel.id)))
             except Exception as exc:
@@ -683,17 +784,25 @@ class HCTrackerBot(commands.Bot):
         if not self._is_action_authorized(interaction):
             await self._deny(interaction)
             return
-        if self.storage is None:
-            await interaction.response.send_message("Bot is still starting; try again shortly.", ephemeral=True)
+        # Acknowledge FIRST (Discord's 3-second deadline), THEN hit the database.
+        if not await self._defer_thinking(interaction):
             return
-        family = await self.storage.get_family(family_id)
+        if self.storage is None:
+            await self._fail_thinking(interaction, "Bot is still starting; try again shortly.")
+            return
+        try:
+            family = await self.storage.get_family(family_id)
+        except Exception as exc:
+            log.exception("could not load family %s for the Scrap button", family_id)
+            await self._fail_thinking(interaction, f"Could not load that challenge: {type(exc).__name__}: {_clip(exc, 200)}")
+            return
         if family is None:
-            await interaction.response.send_message("That challenge is not in the database anymore.", ephemeral=True)
+            await self._fail_thinking(interaction, "That challenge is not in the database anymore.")
             return
         channel = interaction.channel
         if channel is not None and channel.id in self.active_jobs:
-            await interaction.response.send_message(
-                "A collection is already running in this channel. Use `/cancel` first.", ephemeral=True
+            await self._fail_thinking(
+                interaction, "A collection is already running in this channel. Use `/cancel` first."
             )
             return
         question = str(family.get("display_text") or "").strip()
@@ -701,7 +810,7 @@ class HCTrackerBot(commands.Bot):
             raws = family.get("raw_questions") or []
             question = str(raws[0]).strip() if raws else ""
         if not question:
-            await interaction.response.send_message("That challenge has no question text stored.", ephemeral=True)
+            await self._fail_thinking(interaction, "That challenge has no question text stored.")
             return
         quota = question_quota(family)  # 60 tasks normal questions, 10 tasks video questions
         # Explicit Scrap click: collect this one question with its quota. Policy
@@ -723,7 +832,12 @@ class HCTrackerBot(commands.Bot):
             await self._deny(interaction)
             return
         if self.storage is None:
-            await interaction.response.send_message("Bot is still starting; try again shortly.", ephemeral=True)
+            await self._ephemeral(interaction, "Bot is still starting; try again shortly.")
+            return
+        # Acknowledge the click in place immediately (deferred update); the alert
+        # embed is edited once the DB write finishes, so a slow DB/Mongo reconnect
+        # can never exceed Discord's 3-second interaction deadline.
+        if not await self._defer_update(interaction):
             return
         try:
             family = await self.storage.set_variant_solvable(
@@ -731,14 +845,12 @@ class HCTrackerBot(commands.Bot):
             )
         except Exception as exc:
             log.exception("saving solvable decision failed: %s", exc)
-            await interaction.response.send_message(
-                f"Could not save the decision: {type(exc).__name__}: {_clip(exc, 200)}", ephemeral=True
+            await self._ephemeral(
+                interaction, f"Could not save the decision: {type(exc).__name__}: {_clip(exc, 200)}"
             )
             return
         if family is None:
-            await interaction.response.send_message(
-                "That challenge is not in the database anymore.", ephemeral=True
-            )
+            await self._ephemeral(interaction, "That challenge is not in the database anymore.")
             return
         state = family_review_state(family)
         embed = None
@@ -764,19 +876,15 @@ class HCTrackerBot(commands.Bot):
         view = AlertActionsView(family_id, variant_key, model_solved=True)
         try:
             if embed is not None:
-                await interaction.response.edit_message(embed=embed, view=view)
+                await interaction.edit_original_response(embed=embed, view=view)
             else:
-                await interaction.response.edit_message(view=view)
+                await interaction.edit_original_response(view=view)
         except Exception as exc:
             log.debug("alert message edit failed: %s", exc)
-            try:
-                if not interaction.response.is_done():
-                    await interaction.response.send_message(
-                        f"Saved: solvable — variant `{variant_key}` (question state: {state}). Nothing scraped.",
-                        ephemeral=True,
-                    )
-            except Exception:
-                pass
+            await self._ephemeral(
+                interaction,
+                f"Saved: solvable — variant `{variant_key}` (question state: {state}). Nothing scraped.",
+            )
 
     # ── /setup review flow ───────────────────────────────────────────────
     def _setup_summary_text(self, session: SetupSession) -> str:
@@ -1116,54 +1224,63 @@ async def collect_cmd(
     if not bot._is_action_authorized(interaction):
         await bot._deny(interaction)
         return
+    # Acknowledge immediately; validation, DB lookups and queue building happen
+    # after the ACK so slow queries can never exceed Discord's 3-second deadline.
+    if not await bot._defer_thinking(interaction):
+        return
     if bot.storage is None or bot.collector is None:
-        await interaction.response.send_message("Bot is still starting; try again shortly.", ephemeral=True)
+        await bot._fail_thinking(interaction, "Bot is still starting; try again shortly.")
         return
     if total is not None and (total < 1 or total > 300):
-        await interaction.response.send_message("total must be between 1 and 300.", ephemeral=True)
+        await bot._fail_thinking(interaction, "total must be between 1 and 300.")
         return
     if drag_drop_cap is not None and (drag_drop_cap < 0 or drag_drop_cap > 300):
-        await interaction.response.send_message("drag_drop_cap must be between 0 and 300.", ephemeral=True)
+        await bot._fail_thinking(interaction, "drag_drop_cap must be between 0 and 300.")
         return
     if video_cap is not None and (video_cap < 0 or video_cap > 300):
-        await interaction.response.send_message("video_cap must be between 0 and 300.", ephemeral=True)
+        await bot._fail_thinking(interaction, "video_cap must be between 0 and 300.")
         return
     q = (question or "").strip() or None
     if q and len(q) > 300:
-        await interaction.response.send_message("question is too long (max 300 chars).", ephemeral=True)
+        await bot._fail_thinking(interaction, "question is too long (max 300 chars).")
         return
     sk = (sitekey or "").strip() or None
     if sk:
         target = next((t for t in bot.settings.targets if t.sitekey == sk), None)
         if target is None:
-            await interaction.response.send_message("Unknown sitekey. See `/targets`.", ephemeral=True)
+            await bot._fail_thinking(interaction, "Unknown sitekey. See `/targets`.")
             return
         if not target.enabled:
-            await interaction.response.send_message(
-                "That sitekey is disabled in TARGETS. Enable it first or omit `sitekey`.", ephemeral=True
+            await bot._fail_thinking(
+                interaction, "That sitekey is disabled in TARGETS. Enable it first or omit `sitekey`."
             )
             return
     channel = interaction.channel
     if channel is None:
-        await interaction.response.send_message("This channel is not available.", ephemeral=True)
+        await bot._fail_thinking(interaction, "This channel is not available.")
         return
 
     if q is None:
         # No question = auto queue of new/unreviewed questions, never a mixed ZIP.
         if total is not None or drag_drop_cap is not None or video_cap is not None:
-            await interaction.response.send_message(
+            await bot._fail_thinking(
+                interaction,
                 "`total`, `drag_drop_cap` and `video_cap` apply only when `question` is given. "
                 "The auto queue collects each new/unreviewed question separately with 60 tasks "
                 "(normal) or 10 tasks (video).",
-                ephemeral=True,
             )
             return
         if channel.id in bot.active_jobs:
-            await interaction.response.send_message(
-                "A collection is already running in this channel. Use `/cancel` first.", ephemeral=True
+            await bot._fail_thinking(
+                interaction, "A collection is already running in this channel. Use `/cancel` first."
             )
             return
-        families = await bot.storage.list_families(limit=1000, include_baseline=True)
+        try:
+            families = await bot.storage.list_families(limit=1000, include_baseline=True)
+        except Exception as exc:
+            log.exception("queue: could not list families")
+            await bot._fail_thinking(interaction, f"Could not load questions: {type(exc).__name__}: {_clip(exc, 200)}")
+            return
         items = build_batch_items(
             families,
             include_baseline=False,
@@ -1172,12 +1289,11 @@ async def collect_cmd(
             video_default=bot.settings.collect_video_default,
         )
         if not items:
-            await interaction.response.send_message(
+            await bot._fail_thinking(
+                interaction,
                 "No new/unreviewed questions are queued right now. Pass `question` to collect a specific question.",
-                ephemeral=True,
             )
             return
-        await interaction.response.defer(thinking=True)
         overview = await interaction.original_response()
         lines = [
             f"📋 **Queued {len(items)} new/unreviewed question(s)** — each question is collected separately "
@@ -1208,7 +1324,12 @@ async def collect_cmd(
         bot._track_queue_task(task)
         return
 
-    families = await bot.storage.list_families(limit=1000, include_baseline=True)
+    try:
+        families = await bot.storage.list_families(limit=1000, include_baseline=True)
+    except Exception as exc:
+        log.exception("collect: could not list families")
+        await bot._fail_thinking(interaction, f"Could not load questions: {type(exc).__name__}: {_clip(exc, 200)}")
+        return
     quota, family = quota_for_question(
         q,
         families,
@@ -1258,41 +1379,45 @@ async def scrap_cmd(
     if not bot._is_action_authorized(interaction):
         await bot._deny(interaction)
         return
+    # Acknowledge immediately; validating inputs, reading/compressing the
+    # reference image and starting the job all happen after the ACK.
+    if not await bot._defer_thinking(interaction):
+        return
     s = bot.settings
     if bot.collector is None or bot.storage is None or bot.client is None:
-        await interaction.response.send_message("Bot is still starting; try again shortly.", ephemeral=True)
+        await bot._fail_thinking(interaction, "Bot is still starting; try again shortly.")
         return
     q = (question or "").strip()
     if not q or len(q) > 300:
-        await interaction.response.send_message("question is required and must be at most 300 characters.", ephemeral=True)
+        await bot._fail_thinking(interaction, "question is required and must be at most 300 characters.")
         return
     if tasks < 1 or tasks > 300:
-        await interaction.response.send_message("tasks must be between 1 and 300.", ephemeral=True)
+        await bot._fail_thinking(interaction, "tasks must be between 1 and 300.")
         return
 
     sk = (sitekey or "").strip() or None
     host_v = (host or "").strip().lower().rstrip("/") or None
     if host_v and ("://" in host_v or "/" in host_v or not _HOST_RE.match(host_v)):
-        await interaction.response.send_message(
-            "host must be a bare domain like `discord.com` (no scheme, no path).", ephemeral=True
+        await bot._fail_thinking(
+            interaction, "host must be a bare domain like `discord.com` (no scheme, no path)."
         )
         return
     base_target: TargetSpec | None = None
     if sk:
         found = next((t for t in s.targets if t.sitekey == sk), None)
         if found is None:
-            await interaction.response.send_message("Unknown sitekey. Pick one from autocomplete or see `/targets`.", ephemeral=True)
+            await bot._fail_thinking(interaction, "Unknown sitekey. Pick one from autocomplete or see `/targets`.")
             return
         if not found.enabled:
-            await interaction.response.send_message(
+            await bot._fail_thinking(
+                interaction,
                 "That sitekey is disabled in TARGETS. Enable it first (or omit `sitekey` to use all enabled targets).",
-                ephemeral=True,
             )
             return
         base_target = found
     enabled_targets = [t for t in s.targets if t.enabled]
     if not base_target and not enabled_targets:
-        await interaction.response.send_message("No enabled targets configured.", ephemeral=True)
+        await bot._fail_thinking(interaction, "No enabled targets configured.")
         return
     explicit_targets: list[TargetSpec] | None
     if base_target is not None:
@@ -1306,7 +1431,7 @@ async def scrap_cmd(
     ref_name: str | None = None
     if reference is not None:
         if reference.size and reference.size > 12_000_000:
-            await interaction.response.send_message("Reference image is too large (max 12 MB).", ephemeral=True)
+            await bot._fail_thinking(interaction, "Reference image is too large (max 12 MB).")
             return
         try:
             raw = await reference.read()
@@ -1314,10 +1439,10 @@ async def scrap_cmd(
                 compress_reference, raw, max_side=s.reference_max_side, quality=s.reference_jpeg_quality
             )
         except ValueError as exc:
-            await interaction.response.send_message(f"Reference image is not usable: {_clip(exc, 250)}", ephemeral=True)
+            await bot._fail_thinking(interaction, f"Reference image is not usable: {_clip(exc, 250)}")
             return
         except Exception as exc:
-            await interaction.response.send_message(f"Could not read reference image: {_clip(exc, 200)}", ephemeral=True)
+            await bot._fail_thinking(interaction, f"Could not read reference image: {_clip(exc, 200)}")
             return
         ref_bytes = compressed.data
         ref_name = reference.filename or "reference"
@@ -1547,11 +1672,17 @@ async def subscribe_cmd(interaction: discord.Interaction) -> None:
         await bot._deny(interaction)
         return
     if bot.storage is None or interaction.channel is None:
-        await interaction.response.send_message("Storage is still starting.", ephemeral=True)
+        await bot._ephemeral(interaction, "Storage is still starting.")
         return
+    await bot._defer_ephemeral(interaction)
     cid = str(interaction.channel.id)
     gid = str(interaction.guild.id) if interaction.guild else None
-    await bot.storage.add_subscription(cid, gid, str(interaction.user.id))
+    try:
+        await bot.storage.add_subscription(cid, gid, str(interaction.user.id))
+    except Exception as exc:
+        log.exception("subscribe failed")
+        await bot._ephemeral(interaction, f"Could not subscribe: {type(exc).__name__}: {_clip(exc, 200)}")
+        return
     already = cid == str(bot.settings.discord_channel_id or "")
     msg = f"✅ This channel (`{cid}`) is subscribed to new-challenge alerts."
     if already:
@@ -1561,7 +1692,7 @@ async def subscribe_cmd(interaction: discord.Interaction) -> None:
         "**Solvable** (mark model-solvable, nothing scraped) and **Scrap** "
         "(collect now: 60 tasks, or 10 for video questions)."
     )
-    await interaction.response.send_message(msg, ephemeral=True)
+    await bot._ephemeral(interaction, msg)
 
 
 @app_commands.command(name="unsubscribe", description="Unsubscribe this channel from new-challenge alerts")
@@ -1571,14 +1702,20 @@ async def unsub_cmd(interaction: discord.Interaction) -> None:
         await bot._deny(interaction)
         return
     if bot.storage is None or interaction.channel is None:
-        await interaction.response.send_message("Storage is still starting.", ephemeral=True)
+        await bot._ephemeral(interaction, "Storage is still starting.")
         return
+    await bot._defer_ephemeral(interaction)
     cid = str(interaction.channel.id)
-    removed = await bot.storage.remove_subscription(cid)
+    try:
+        removed = await bot.storage.remove_subscription(cid)
+    except Exception as exc:
+        log.exception("unsubscribe failed")
+        await bot._ephemeral(interaction, f"Could not unsubscribe: {type(exc).__name__}: {_clip(exc, 200)}")
+        return
     msg = "✅ Removed this channel from alerts." if removed else "This channel was not subscribed."
     if cid == str(bot.settings.discord_channel_id or ""):
         msg += "\nNote: it is still the default `DISCORD_CHANNEL_ID` from the environment, so alerts will keep going here."
-    await interaction.response.send_message(msg, ephemeral=True)
+    await bot._ephemeral(interaction, msg)
 
 
 @app_commands.command(name="cancel", description="Cancel the active collection in this channel")

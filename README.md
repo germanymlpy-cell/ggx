@@ -94,8 +94,9 @@ All commands require the owner (`DISCORD_OWNER_ID`) or, if that is unset, Manage
   - baseline questions are queued only after a review decision exists (a variant marked non-solvable or needs review makes the question collectable);
   - untouched baseline questions stay skipped;
   - questions are deduplicated across format families sharing the same canonical prompt; video questions (10 tasks) run before normal ones.
-- **Alert button `Solvable`** marks that question+variant model-solvable in the DB (same effect as `/setup`), adds a “Review saved” field to the embed and disables the button. It never starts a collection.
-- **Alert button `Scrap`** starts a single-question job immediately with its quota (60 normal / 10 video). The solvability policy still applies, so a variant marked solvable is skipped (use `/collect … force:true` or `/scrap … force:true` to override); unreviewed/non-solvable variants are scraped.
+- **Alert button `Solvable`** acknowledges the click immediately in place (deferred update) before any DB write, then marks that question+variant model-solvable in the DB (same effect as `/setup`), adds a “Review saved” field to the embed and disables the button. It never starts a collection.
+- **Alert button `Scrap`** acknowledges immediately (deferred “thinking” message) before any DB lookup, then starts a single-question job with its quota (60 normal / 10 video). The solvability policy still applies, so a variant marked solvable is skipped (use `/collect … force:true` or `/scrap … force:true` to override); unreviewed/non-solvable variants are scraped.
+- **No interaction timeouts:** all interactive handlers (`/collect`, `/scrap`, `/subscribe`, `/unsubscribe`, alert buttons) call Discord's defer within the 3-second deadline before slow storage work, and preview rendering / ZIP packing run in worker threads so the event loop stays responsive.
 
 ### How `/setup` decisions drive collection
 
@@ -122,8 +123,8 @@ Excluded on purpose: image bytes/URLs, `task_key`, `captcha_key`, tolerance/velo
 1. Pick a target from the shuffled rotation (waits for the shared per-target pacing/cooldown slot); fetch via cached `api.js` version → `checksiteconfig` preflight → Playwright HSW solve from the `HSW_WORKERS` pool (`hsw_worker.py`) → `getcaptcha`. Parallel workers overlap network, HSW solves and media downloads while different sitekeys run in parallel.
 2. Filter: allowed type → question matcher (one question only) → per-kind caps (60 non-video / 10 video by default) → solvability policy → download media to a unique staging dir (streaming, magic-byte sniffing, per-file/per-task caps, optional reference matching).
 3. Accept under an `asyncio.Lock`: move staging dir to `tasks/task_NNNN`, write `payload.json` + `meta.json`.
-4. Pack greedy ZIP parts under the upload limit, render a contact-sheet preview, compose Discord messages (question, type, captured-from, counts, reference summary).
-5. Deliver sequentially (≤ 10 attachments per message), then delete the job directory in `finally`.
+4. Pack greedy ZIP parts under the upload limit, render a contact-sheet preview (off the event loop), compose Discord **embed** messages: the first message shows the question, type, captured-from, tasks/counts, archives, reference summary and the preview image via `attachment://`; extra ZIP-part messages get compact embeds. Plain `content` is kept as a CLI fallback.
+5. Deliver sequentially (≤ 10 attachments per message, embeds via `discord.Embed`), replace the progress message with a final summary embed, then delete the job directory in `finally`.
 
 Per-question ZIP layout:
 

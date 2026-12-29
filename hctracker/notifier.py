@@ -90,7 +90,7 @@ class Notifier:
                     except Exception as exc:
                         log.debug("preview video frame failed: %s", exc)
                 elif bg_file and not bg_file.endswith((".webm", ".mp4")):
-                    image = compose_task_image(temp_dir, entry)
+                    image = await asyncio.to_thread(compose_task_image, temp_dir, entry)
                 tiles.append(
                     Tile(
                         image=image,
