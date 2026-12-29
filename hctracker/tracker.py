@@ -63,16 +63,66 @@ class Tracker:
         self.client = client
         self.on_new = on_new
         self.state = TrackerState(enabled=bool(settings.tracker_enabled))
+        self._paused = False
+        self._resume_event = asyncio.Event()
+        self._resume_event.set()
+        self._wake_event = asyncio.Event()
+
+    def pause(self) -> None:
+        """Pause new tracker cycles (e.g. during active /review mode)."""
+        if not self._paused:
+            self._paused = True
+            self.state.paused = True
+            self._resume_event.clear()
+            log.info("tracker paused for review mode")
+
+    def resume(self, *, run_now: bool = False) -> None:
+        """Resume tracker polling for new challenges."""
+        was_paused = self._paused
+        self._paused = False
+        self.state.paused = False
+        self._resume_event.set()
+        if run_now:
+            self._wake_event.set()
+        if was_paused:
+            log.info("tracker resumed (finding new challenges)")
+
+    async def _wait_unpaused(self, stop_event: asyncio.Event) -> bool:
+        """Block while paused; return True if stop was requested."""
+        while self._paused and not stop_event.is_set():
+            stop_task = asyncio.create_task(stop_event.wait())
+            res_task = asyncio.create_task(self._resume_event.wait())
+            try:
+                await asyncio.wait(
+                    {stop_task, res_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                for t in (stop_task, res_task):
+                    if not t.done():
+                        t.cancel()
+        return stop_event.is_set()
 
     async def _sleep(self, stop_event: asyncio.Event, seconds: float) -> bool:
-        """Sleep up to `seconds`; return True if stop was requested."""
+        """Sleep up to `seconds`; return True if stop was requested, False on timeout/wake."""
         if seconds <= 0:
             return stop_event.is_set()
+        self._wake_event.clear()
+        stop_task = asyncio.create_task(stop_event.wait())
+        wake_task = asyncio.create_task(self._wake_event.wait())
         try:
-            await asyncio.wait_for(stop_event.wait(), timeout=seconds)
-            return True
-        except asyncio.TimeoutError:
-            return stop_event.is_set()
+            done, _ = await asyncio.wait(
+                {stop_task, wake_task},
+                timeout=seconds,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if stop_task in done or stop_event.is_set():
+                return True
+            return False
+        finally:
+            for t in (stop_task, wake_task):
+                if not t.done():
+                    t.cancel()
 
     async def run(self, stop_event: asyncio.Event) -> None:
         self.state.running = True
@@ -92,6 +142,8 @@ class Tracker:
             if await self._sleep(stop_event, float(self.settings.tracker_startup_delay_seconds)):
                 return
             while not stop_event.is_set():
+                if await self._wait_unpaused(stop_event):
+                    break
                 try:
                     await self.run_cycle()
                 except asyncio.CancelledError:
@@ -214,6 +266,7 @@ class Tracker:
 
         await asyncio.gather(*[one(t) for t in jobs])
 
+        notifier_error = False
         for family, challenge, proc in new_items:
             if self.on_new is None:
                 continue
@@ -224,10 +277,14 @@ class Tracker:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                notifier_error = True
                 log.exception("new-challenge notifier failed: %s", exc)
                 self.state.last_error = f"notifier: {exc}"
                 self.state.last_error_at = time.time()
 
+        if stats["errors"] == 0 and not notifier_error:
+            self.state.last_error = None
+            self.state.last_error_at = None
         stats["duration_seconds"] = round(time.monotonic() - t0, 2)
         self.state.cycles += 1
         self.state.last_cycle = stats

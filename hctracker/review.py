@@ -143,54 +143,49 @@ class ReviewSample:
     def review_embed(
         self,
         index: int,
-        total_hint: int,
         *,
         solvable_count: int = 0,
         scrap_count: int = 0,
+        buffered_ahead: int = 0,
         attachment_name: str | None = None,
-        still_loading: bool = False,
     ):
-        """Compact, rapid-fire /review card embed with 2 actions: Solvable vs Scrap."""
+        """Professional continuous /review card embed with Solvable / Scrap / Stop Review."""
         import discord
 
+        kind_emoji = {"drag_drop": "🧩", "video": "🎬", "area_select": "🎯"}.get(self.kind, "🔍")
         current_state = {
             None: "🆕 Unreviewed",
             True: "✅ Previously Solvable",
             False: "📥 Previously Scrap",
         }[self.variant_solvable]
-        total_txt = f"{total_hint}" if not still_loading else f"{total_hint}+"
+        source_lbl = self.target_label or self.host
         embed = discord.Embed(
             title=self.question[:256],
             description=(
-                f"{type_display(self.request_type, self.is_video)} (`{self.request_type}`) · "
-                f"Source: **{self.target_label or self.host}**"
+                f"{kind_emoji} **{type_display(self.request_type, self.is_video)}** (`{self.request_type}`)\n"
+                f"Source: **{source_lbl}** (`{self.host}`)"
             )[:2048],
             color=0x6366F1,
         )
-        embed.set_author(name=f"⚡ Fast Review · Card {index + 1} of {total_txt}")
+        embed.set_author(name=f"⚡ Review Mode · Card #{index + 1} · Tracker Paused")
         embed.add_field(
-            name="Variant",
-            value=f"`{self.variant_key}` — {self.variant_descriptor}"[:1024],
+            name="Structural Variant",
+            value=f"`{self.variant_key}`\n{self.variant_descriptor}"[:1024],
             inline=True,
         )
         embed.add_field(
-            name="DB Status",
-            value=f"{current_state}\n`{self.sitekey}`"[:1024],
-            inline=True,
-        )
-        embed.add_field(
-            name="Register Choice",
+            name="DB & Session Tally",
             value=(
-                "✅ **Solvable** → mark solved (skip scraping)   ·   "
-                "📥 **Scrap** → mark unsolvable (queue for scraping)"
-            ),
-            inline=False,
+                f"Status: {current_state} · {self.tasks_in_sample} task(s)\n"
+                f"Saved: **✅ {solvable_count} Solvable** · **📥 {scrap_count} Scrap**"
+            )[:1024],
+            inline=True,
         )
         if attachment_name:
             embed.set_image(url=f"attachment://{attachment_name}")
+        buf_txt = f"{buffered_ahead} queued ahead · " if buffered_ahead > 0 else ""
         embed.set_footer(
-            text=f"Session tally: {solvable_count} Solvable · {scrap_count} Scrap"
-            + (" · fetching more…" if still_loading else "")
+            text=f"{buf_txt}Sitekey {self.sitekey} · Click ✅ Solvable, 📥 Scrap, or ⏹️ Stop Review"
         )
         return embed
 
@@ -257,7 +252,8 @@ async def _render_preview(
 
     header = [
         challenge.question,
-        f"{type_display(challenge.request_type, challenge.is_video)}  ·  variant {variant.key}  ·  {variant.descriptor}",
+        f"{type_display(challenge.request_type, challenge.is_video)}  ·  "
+        f"{challenge.target_label or challenge.host}  ·  {variant.descriptor}",
     ]
     try:
         preview = await asyncio.to_thread(
@@ -282,8 +278,17 @@ async def scrape_review_samples(
     time_limit: float | None = None,
     max_attempts: int | None = None,
     on_sample: Callable[[ReviewSample], Awaitable[None] | None] | None = None,
+    continuous: bool = False,
+    stop_event: asyncio.Event | None = None,
+    wait_for_slot: Callable[[], Awaitable[None]] | None = None,
+    max_idle_attempts: int = 60,
 ) -> ReviewScrapeResult:
-    """Scrape up to `samples` distinct question+format variants for review."""
+    """Scrape distinct question+format variants across targets for review.
+
+    When `continuous=True`, keeps rotating across all enabled sitekeys until
+    `stop_event` is set (or `max_idle_attempts` consecutive attempts yield no
+    unreviewed challenges), throttling via `wait_for_slot` when buffered ahead.
+    """
     result = ReviewScrapeResult()
     started = time.monotonic()
     limit_s = float(time_limit or settings.setup_time_limit_seconds)
@@ -309,6 +314,7 @@ async def scrape_review_samples(
     cursor = 0
 
     seen_pairs: set[tuple[str, str]] = set()
+    idle_streak = 0
 
     def pick_target(now: float) -> tuple[TargetSpec | None, float]:
         nonlocal cursor
@@ -330,20 +336,31 @@ async def scrape_review_samples(
             best_wait = wait if best_wait is None else min(best_wait, wait)
         return None, max(0.1, best_wait or 0.5)
 
-    while len(result.samples) < want and result.attempts < limit_attempts:
-        if time.monotonic() - started >= limit_s:
-            break
+    def _keep_going() -> bool:
+        if stop_event is not None and stop_event.is_set():
+            return False
+        if continuous:
+            return idle_streak < max_idle_attempts
+        return (
+            len(result.samples) < want
+            and result.attempts < limit_attempts
+            and (time.monotonic() - started) < limit_s
+        )
+
+    while _keep_going():
+        if wait_for_slot is not None:
+            await wait_for_slot()
+            if not _keep_going():
+                break
         now = time.monotonic()
         target, wait_s = pick_target(now)
         if target is None:
             await asyncio.sleep(min(wait_s, 1.5))
             continue
-        # HCaptchaClient enforces the shared per-target HCAPTCHA_*_DELAY spacing.
-        if result.attempts >= limit_attempts or (time.monotonic() - started) >= limit_s:
-            break
-        if len(result.samples) >= want:
+        if not _keep_going():
             break
         result.attempts += 1
+        idle_streak += 1
 
         try:
             res = await client.fetch_async(target)
@@ -407,6 +424,7 @@ async def scrape_review_samples(
             continue
 
         seen_pairs.add(pair)
+        idle_streak = 0
         variants = family_variants(family)
         reviewed_count = sum(
             1 for st in variant_review_states(family).values() if st is not None

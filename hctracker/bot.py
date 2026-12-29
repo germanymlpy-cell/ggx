@@ -332,14 +332,16 @@ class FastReviewSession:
     id: str
     user_id: str
     channel_id: str
-    target_count: int
+    message: Any = None
     samples: list[ReviewSample] = field(default_factory=list)
     decisions: list[tuple[ReviewSample, bool]] = field(default_factory=list)
     index: int = 0
+    stopped: bool = False
     scrape_done: bool = False
     scrape_summary: str = ""
     scrape_error: str | None = None
     wake: asyncio.Event = field(default_factory=asyncio.Event)
+    stop_event: asyncio.Event = field(default_factory=asyncio.Event)
     producer_task: asyncio.Task | None = None
     created_at: float = field(default_factory=time.time)
 
@@ -399,8 +401,8 @@ class HCTrackerBot(commands.Bot):
         log.info("registered persistent alert buttons (Solvable, Scrap)")
 
         for cmd in (
-            collect_cmd, scrap_cmd, setup_cmd, review_cmd, status_cmd, newest_cmd, targets_cmd,
-            subscribe_cmd, unsub_cmd, cancel_cmd,
+            collect_cmd, scrap_cmd, setup_cmd, review_cmd, stop_review_cmd,
+            status_cmd, newest_cmd, targets_cmd, subscribe_cmd, unsub_cmd, cancel_cmd,
         ):
             self.tree.add_command(cmd)
         self.tree.on_error = self._on_tree_error
@@ -441,6 +443,8 @@ class HCTrackerBot(commands.Bot):
         self._closing = True
         log.info("shutting down…")
         self.tracker_stop.set()
+        for sess in list(self.review_sessions.values()):
+            self._stop_review_session(sess, resume_tracker=False)
         for handle in list(self.active_jobs.values()):
             if handle.task is not None and not handle.task.done():
                 handle.task.cancel()
@@ -1230,64 +1234,111 @@ class HCTrackerBot(commands.Bot):
         except Exception:
             log.exception("sending next setup review card failed")
 
-    # ── /review fast-register flow ───────────────────────────────────────
-    def _fast_review_summary_embed(self, session: FastReviewSession) -> discord.Embed:
+    # ── /review continuous fast-register flow ────────────────────────────
+    def _stop_review_session(self, session: FastReviewSession, *, resume_tracker: bool = True) -> None:
+        session.stopped = True
+        session.stop_event.set()
+        session.wake.set()
+        if session.producer_task is not None and not session.producer_task.done():
+            session.producer_task.cancel()
+        self.review_sessions.pop(session.id, None)
+        if resume_tracker and self.tracker is not None and not self.review_sessions:
+            self.tracker.resume(run_now=True)
+
+    async def _edit_review_message(
+        self,
+        interaction: discord.Interaction | None,
+        session: FastReviewSession,
+        **kwargs: Any,
+    ) -> None:
+        if session.message is not None:
+            try:
+                await session.message.edit(**kwargs)
+                return
+            except discord.NotFound:
+                return
+            except Exception:
+                pass
+        if interaction is not None:
+            await interaction.edit_original_response(**kwargs)
+
+    def _fast_review_summary_embed(
+        self, session: FastReviewSession, *, reason: str = "Stopped by user"
+    ) -> discord.Embed:
         solvable_n = sum(1 for _, dec in session.decisions if dec is True)
         scrap_n = sum(1 for _, dec in session.decisions if dec is False)
         lines = []
-        for i, (sample, dec) in enumerate(session.decisions[:20], 1):
+        for i, (sample, dec) in enumerate(session.decisions[-15:], max(1, len(session.decisions) - 14)):
             badge = "✅ Solvable" if dec else "📥 Scrap"
-            lines.append(f"`{i}.` {badge} · **{_clip(sample.question, 95)}** (`{sample.variant_key}`)")
-        if len(session.decisions) > 20:
-            lines.append(f"… +{len(session.decisions) - 20} more")
+            lines.append(f"`{i}.` {badge} · **{_clip(sample.question, 90)}** (`{sample.variant_key}`)")
+        if len(session.decisions) > 15:
+            lines.insert(0, f"*…showing latest 15 of {len(session.decisions)} registered…*")
         embed = discord.Embed(
-            title=f"Fast Review Complete ({len(session.decisions)} Registered)",
-            description=_clip("\n".join(lines) if lines else "No decisions recorded.", 4096),
-            color=0x22C55E,
+            title=f"Registered {len(session.decisions)} Variant(s) to Database",
+            description=_clip("\n".join(lines) if lines else "No decisions were recorded in this session.", 4096),
+            color=0x22C55E if session.decisions else 0x0EA5E9,
             timestamp=datetime.now(timezone.utc),
         )
-        embed.set_author(name="⚡ Fast Review Summary")
+        embed.set_author(name="⏹️ Review Stopped · Tracker Resumed")
         embed.add_field(
-            name="Saved to Database",
+            name="Session Summary",
             value=(
                 f"✅ **Solvable:** {solvable_n} (skipped under `{self.settings.solvable_policy}`)\n"
                 f"📥 **Scrap:** {scrap_n} (marked collectable)"
             ),
-            inline=False,
+            inline=True,
+        )
+        embed.add_field(
+            name="Background Tracker",
+            value=f"🟢 Resumed polling all enabled sitekeys for new challenges.\nReason: {reason}",
+            inline=True,
         )
         if session.scrape_summary:
             embed.set_footer(text=_clip(session.scrape_summary, 2048))
         return embed
 
-    async def start_fast_review(
-        self,
-        interaction: discord.Interaction,
-        *,
-        samples: int,
-        question: str | None = None,
-        sitekey: str | None = None,
-        include_reviewed: bool = False,
-    ) -> None:
+    async def start_fast_review(self, interaction: discord.Interaction) -> None:
         if self.client is None or self.storage is None:
-            await self._ephemeral(interaction, "Bot is still starting; try again shortly.", title="Please Wait")
+            await self._fail_thinking(interaction, "Bot is still starting; try again shortly.")
             return
-        now = time.time()
-        for sid in [sid for sid, sess in self.review_sessions.items() if now - sess.created_at > 3600]:
-            old = self.review_sessions.pop(sid, None)
-            if old and old.producer_task and not old.producer_task.done():
-                old.producer_task.cancel()
+
+        # Stop any prior review session cleanly before starting a fresh one.
+        for old in list(self.review_sessions.values()):
+            self._stop_review_session(old, resume_tracker=False)
+            if old.message is not None:
+                try:
+                    await old.message.edit(
+                        content=None,
+                        embed=self._fast_review_summary_embed(old, reason="Replaced by new /review session"),
+                        attachments=[],
+                        view=None,
+                    )
+                except Exception:
+                    pass
+
+        if self.tracker is not None:
+            self.tracker.pause()
 
         session = FastReviewSession(
             id=uuid.uuid4().hex[:8],
             user_id=str(interaction.user.id),
             channel_id=str(interaction.channel_id or ""),
-            target_count=max(1, min(int(samples), 25)),
         )
         self.review_sessions[session.id] = session
 
         async def _on_sample(sample: ReviewSample) -> None:
             session.samples.append(sample)
             session.wake.set()
+
+        async def _wait_for_slot() -> None:
+            while not session.stop_event.is_set() and (len(session.samples) - session.index) >= 3:
+                session.wake.clear()
+                if session.stop_event.is_set() or (len(session.samples) - session.index) < 3:
+                    break
+                try:
+                    await asyncio.wait_for(session.wake.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    pass
 
         async def _produce() -> None:
             try:
@@ -1296,17 +1347,18 @@ class HCTrackerBot(commands.Bot):
                     self.client,  # type: ignore[arg-type]
                     self.storage,  # type: ignore[arg-type]
                     self.hsw,
-                    samples=session.target_count,
-                    question=question,
-                    sitekey=sitekey,
-                    include_reviewed=include_reviewed,
+                    include_reviewed=False,
                     on_sample=_on_sample,
+                    continuous=True,
+                    stop_event=session.stop_event,
+                    wait_for_slot=_wait_for_slot,
+                    max_idle_attempts=60,
                 )
                 session.scrape_summary = res.summary_text()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                log.exception("fast review sampling failed")
+                log.exception("continuous review sampling failed")
                 session.scrape_error = f"{type(exc).__name__}: {exc}"
             finally:
                 session.scrape_done = True
@@ -1315,54 +1367,58 @@ class HCTrackerBot(commands.Bot):
         session.producer_task = asyncio.create_task(_produce(), name=f"fast-review-{session.id}")
         self._track_queue_task(session.producer_task)
 
-        # Wait only until the first card arrives (or scraping terminates).
-        while not session.samples and not session.scrape_done:
+        # Wait until Card #1 arrives (or stream exits).
+        while not session.samples and not session.scrape_done and not session.stopped:
             session.wake.clear()
-            if session.samples or session.scrape_done:
+            if session.samples or session.scrape_done or session.stopped:
                 break
             await session.wake.wait()
 
+        if session.stopped:
+            return
+
         if not session.samples:
-            self.review_sessions.pop(session.id, None)
+            self._stop_review_session(session, resume_tracker=True)
             if session.scrape_error:
-                await interaction.followup.send(
-                    embed=_notice_embed(
-                        "❌ Fast Review Failed",
-                        f"```{_clip(session.scrape_error, 350)}```",
-                        color=0xEF4444,
-                    ),
-                    ephemeral=True,
+                await self._fail_thinking(
+                    interaction,
+                    f"Review sampling failed: {session.scrape_error}",
                 )
             else:
-                await interaction.followup.send(
+                await interaction.edit_original_response(
+                    content=None,
                     embed=_notice_embed(
-                        "No Review Cards Available",
-                        "No unreviewed challenges matched (or all sampled variants already have decisions).\n\n"
-                        + (f"`{session.scrape_summary}`\n\n" if session.scrape_summary else "")
-                        + "Try `include_reviewed:true`, another `sitekey`, or check `/targets`.",
-                        color=0xF59E0B,
+                        "No Unreviewed Challenges Found",
+                        "All sampled live challenges across enabled sitekeys already have review decisions.\n"
+                        "Background tracker has resumed finding new challenges.\n\n"
+                        + (f"`{session.scrape_summary}`" if session.scrape_summary else ""),
+                        color=0x0EA5E9,
                     ),
-                    ephemeral=True,
                 )
             return
+
+        try:
+            session.message = await interaction.original_response()
+        except Exception:
+            session.message = None
 
         first = session.samples[0]
         filename = f"review_1_{first.variant_key}.jpg"
         file = discord.File(io.BytesIO(first.preview), filename=filename)
-        total_hint = session.target_count if not session.scrape_done else len(session.samples)
         embed = first.review_embed(
             0,
-            total_hint,
             solvable_count=0,
             scrap_count=0,
+            buffered_ahead=max(0, len(session.samples) - 1),
             attachment_name=filename,
-            still_loading=not session.scrape_done,
         )
-        await interaction.followup.send(
+        await self._edit_review_message(
+            interaction,
+            session,
+            content=None,
             embed=embed,
-            file=file,
+            attachments=[file],
             view=FastReviewView(self, session.id, 0),
-            ephemeral=True,
         )
 
     async def handle_fast_review_decision(
@@ -1375,11 +1431,11 @@ class HCTrackerBot(commands.Bot):
             await self._ephemeral(interaction, "Storage is still starting; try again shortly.", title="Please Wait")
             return
         session = self.review_sessions.get(session_id)
-        if session is None:
+        if session is None or session.stopped:
             await self._ephemeral(
                 interaction,
-                "This fast review session expired. Run `/review` again.",
-                title="Session Expired",
+                "This review session has already ended. Run `/review` to start a new one.",
+                title="Session Ended",
                 color=0xF59E0B,
             )
             return
@@ -1388,6 +1444,8 @@ class HCTrackerBot(commands.Bot):
             return
         if not await self._defer_update(interaction):
             return
+        if session.message is None and getattr(interaction, "message", None) is not None:
+            session.message = interaction.message
 
         sample = session.samples[index]
         try:
@@ -1395,7 +1453,7 @@ class HCTrackerBot(commands.Bot):
                 sample.family_id, sample.variant_key, solvable, str(interaction.user.id)
             )
         except Exception as exc:
-            log.exception("saving fast review decision failed: %s", exc)
+            log.exception("saving review decision failed: %s", exc)
             await self._ephemeral(
                 interaction,
                 f"Could not save decision: {type(exc).__name__}: {_clip(exc, 200)}",
@@ -1414,47 +1472,51 @@ class HCTrackerBot(commands.Bot):
 
         session.decisions.append((sample, solvable))
         session.index += 1
+        session.wake.set()
 
-        if session.index >= len(session.samples) and not session.scrape_done:
-            # Producer is still scraping the next sample: show a brief loading state
-            # and flip automatically as soon as the next sample arrives.
+        if session.index >= len(session.samples) and not session.scrape_done and not session.stopped:
             wait_embed = _notice_embed(
                 "⏳ Fetching Next Challenge…",
                 f"Saved **{'✅ Solvable' if solvable else '📥 Scrap'}** for `{sample.variant_key}`.\n"
-                "Waiting for next sampled challenge…",
+                "Sampling next unreviewed challenge across enabled sitekeys…",
                 color=0x0EA5E9,
             )
             try:
-                await interaction.edit_original_response(
+                await self._edit_review_message(
+                    interaction,
+                    session,
                     content=None,
                     embed=wait_embed,
                     attachments=[],
-                    view=FastReviewView(self, session.id, index, disabled=True),
+                    view=FastReviewView(self, session.id, index, waiting=True),
                 )
             except Exception:
                 pass
-            while session.index >= len(session.samples) and not session.scrape_done:
+            while session.index >= len(session.samples) and not session.scrape_done and not session.stopped:
                 session.wake.clear()
-                if session.index < len(session.samples) or session.scrape_done:
+                if session.index < len(session.samples) or session.scrape_done or session.stopped:
                     break
                 await session.wake.wait()
+
+        if session.stopped:
+            return
 
         if session.index < len(session.samples):
             nxt = session.samples[session.index]
             solvable_n = sum(1 for _, dec in session.decisions if dec is True)
             scrap_n = sum(1 for _, dec in session.decisions if dec is False)
-            total_hint = session.target_count if not session.scrape_done else len(session.samples)
             filename = f"review_{session.index + 1}_{nxt.variant_key}.jpg"
             file = discord.File(io.BytesIO(nxt.preview), filename=filename)
             nxt_embed = nxt.review_embed(
                 session.index,
-                total_hint,
                 solvable_count=solvable_n,
                 scrap_count=scrap_n,
+                buffered_ahead=max(0, len(session.samples) - session.index - 1),
                 attachment_name=filename,
-                still_loading=not session.scrape_done,
             )
-            await interaction.edit_original_response(
+            await self._edit_review_message(
+                interaction,
+                session,
                 content=None,
                 embed=nxt_embed,
                 attachments=[file],
@@ -1462,11 +1524,41 @@ class HCTrackerBot(commands.Bot):
             )
             return
 
-        self.review_sessions.pop(session.id, None)
-        summary_embed = self._fast_review_summary_embed(session)
-        await interaction.edit_original_response(
+        self._stop_review_session(session, resume_tracker=True)
+        reason = session.scrape_error or "All sampled live challenges are now reviewed"
+        await self._edit_review_message(
+            interaction,
+            session,
             content=None,
-            embed=summary_embed,
+            embed=self._fast_review_summary_embed(session, reason=reason),
+            attachments=[],
+            view=None,
+        )
+
+    async def handle_fast_review_stop(self, interaction: discord.Interaction, session_id: str) -> None:
+        if not self._is_action_authorized(interaction):
+            await self._deny(interaction)
+            return
+        if not await self._defer_update(interaction):
+            return
+        session = self.review_sessions.get(session_id)
+        if session is None:
+            if self.tracker is not None and self.tracker.state.paused:
+                self.tracker.resume(run_now=True)
+            await self._ephemeral(
+                interaction,
+                "Review session is already stopped. Tracker is polling for new challenges.",
+                title="Review Already Stopped",
+            )
+            return
+        if session.message is None and getattr(interaction, "message", None) is not None:
+            session.message = interaction.message
+        self._stop_review_session(session, resume_tracker=True)
+        await self._edit_review_message(
+            interaction,
+            session,
+            content=None,
+            embed=self._fast_review_summary_embed(session, reason="Stopped via Stop Review button"),
             attachments=[],
             view=None,
         )
@@ -1570,7 +1662,10 @@ class HCTrackerBot(commands.Bot):
             if last
             else "waiting for first cycle"
         )
-        t_badge = "🟢 Running" if tracker.get("running") else ("🟡 Stopped" if tracker.get("enabled") else "⚪ Disabled")
+        t_badge = (
+            "⏸️ Paused (review)" if tracker.get("paused")
+            else ("🟢 Running" if tracker.get("running") else ("🟡 Stopped" if tracker.get("enabled") else "⚪ Disabled"))
+        )
         tracker_val = (
             f"{t_badge} · **{tracker.get('cycles', 0)}** cycles ({s.tracker_interval_seconds}s × {s.tracker_samples_per_target})\n"
             f"Last ({_ts(tracker.get('last_cycle_finished'))}): {last_cycle_txt}\n"
@@ -2069,68 +2164,63 @@ async def setup_cmd(
 
 @app_commands.command(
     name="review",
-    description="Fast review mode: show challenge image + details with Solvable / Scrap buttons to register DB",
+    description="Continuous review mode: cycle all sitekeys with Solvable / Scrap / Stop Review buttons",
 )
-@app_commands.describe(
-    samples="How many distinct question+variant cards to review (default 10, max 25)",
-    question="Only review challenges matching this question (optional)",
-    sitekey="Only sample this sitekey (default: all enabled sitekeys in random rotation)",
-    include_reviewed="Include variants that already have a saved decision (default false)",
-)
-async def review_cmd(
-    interaction: discord.Interaction,
-    samples: Optional[int] = None,
-    question: Optional[str] = None,
-    sitekey: Optional[str] = None,
-    include_reviewed: bool = False,
-) -> None:
+async def review_cmd(interaction: discord.Interaction) -> None:
     bot = _bot(interaction)
     if not bot._is_action_authorized(interaction):
         await bot._deny(interaction)
         return
-    if bot.client is None or bot.storage is None:
-        await bot._ephemeral(interaction, "Bot is still starting; try again shortly.", title="Please Wait")
+    if not await bot._defer_thinking(interaction):
         return
-    want = 10 if samples is None else int(samples)
-    if want < 1 or want > 25:
+    await bot.start_fast_review(interaction)
+
+
+@app_commands.command(
+    name="stop_review",
+    description="Stop active review mode and resume finding new challenges",
+)
+async def stop_review_cmd(interaction: discord.Interaction) -> None:
+    bot = _bot(interaction)
+    if not bot._is_action_authorized(interaction):
+        await bot._deny(interaction)
+        return
+    await bot._defer_ephemeral(interaction)
+    sessions = list(bot.review_sessions.values())
+    if not sessions:
+        if bot.tracker is not None and bot.tracker.state.paused:
+            bot.tracker.resume(run_now=True)
         await bot._ephemeral(
-            interaction, "`samples` must be between 1 and 25.", title="Invalid Parameter", color=0xEF4444
+            interaction,
+            "No active `/review` session. Background tracker is polling for new challenges.",
+            title="Tracker Active",
         )
         return
-    q = (question or "").strip() or None
-    if q and len(q) > 300:
-        await bot._ephemeral(
-            interaction, "`question` is too long (max 300 chars).", title="Invalid Parameter", color=0xEF4444
-        )
-        return
-    sk = (sitekey or "").strip() or None
-    if sk:
-        target = next((t for t in bot.settings.targets if t.sitekey == sk), None)
-        if target is None:
-            await bot._ephemeral(interaction, "Unknown sitekey. See `/targets`.", title="Unknown Sitekey", color=0xEF4444)
-            return
-        if not target.enabled:
-            await bot._ephemeral(
-                interaction,
-                "That sitekey is disabled in `TARGETS`. Enable it first or omit `sitekey`.",
-                title="Sitekey Disabled",
-                color=0xF59E0B,
-            )
-            return
-    await interaction.response.defer(ephemeral=True, thinking=True)
-    await bot.start_fast_review(
+    total_saved = 0
+    for sess in sessions:
+        total_saved += len(sess.decisions)
+        bot._stop_review_session(sess, resume_tracker=True)
+        if sess.message is not None:
+            try:
+                await sess.message.edit(
+                    content=None,
+                    embed=bot._fast_review_summary_embed(sess, reason="Stopped via /stop_review"),
+                    attachments=[],
+                    view=None,
+                )
+            except Exception:
+                pass
+    await bot._ephemeral(
         interaction,
-        samples=want,
-        question=q,
-        sitekey=sk,
-        include_reviewed=bool(include_reviewed),
+        f"Stopped review mode (**{total_saved}** variant(s) registered) and resumed finding new challenges.",
+        title="⏹️ Review Stopped · Tracker Resumed",
+        color=0x22C55E,
     )
 
 
 @scrap_cmd.autocomplete("sitekey")
 @collect_cmd.autocomplete("sitekey")
 @setup_cmd.autocomplete("sitekey")
-@review_cmd.autocomplete("sitekey")
 async def sitekey_autocomplete(
     interaction: discord.Interaction, current: str
 ) -> list[app_commands.Choice[str]]:

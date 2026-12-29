@@ -209,10 +209,10 @@ class SetupReviewView(discord.ui.View):
 
 
 class FastReviewView(discord.ui.View):
-    """Two-button rapid review card for `/review`: Solvable vs Scrap."""
+    """Continuous review card controls for `/review`: Solvable, Scrap, Stop Review."""
 
-    def __init__(self, bot: Any, session_id: str, index: int, disabled: bool = False) -> None:
-        super().__init__(timeout=900)
+    def __init__(self, bot: Any, session_id: str, index: int, *, waiting: bool = False) -> None:
+        super().__init__(timeout=None)
         self.bot = bot
         self.session_id = session_id
         self.index = index
@@ -221,20 +221,29 @@ class FastReviewView(discord.ui.View):
             label="Solvable",
             style=discord.ButtonStyle.success,
             emoji="✅",
-            disabled=disabled,
+            disabled=waiting,
             row=0,
         )
         scrap_btn = discord.ui.Button(
             label="Scrap",
             style=discord.ButtonStyle.primary,
             emoji="📥",
-            disabled=disabled,
+            disabled=waiting,
+            row=0,
+        )
+        stop_btn = discord.ui.Button(
+            label="Stop Review",
+            style=discord.ButtonStyle.danger,
+            emoji="⏹️",
+            disabled=False,
             row=0,
         )
         solvable_btn.callback = self._make_callback(True)
         scrap_btn.callback = self._make_callback(False)
+        stop_btn.callback = self._on_stop
         self.add_item(solvable_btn)
         self.add_item(scrap_btn)
+        self.add_item(stop_btn)
 
     def _make_callback(self, solvable: bool):
         async def _cb(interaction: discord.Interaction) -> None:
@@ -247,3 +256,10 @@ class FastReviewView(discord.ui.View):
                 await _respond_error(interaction, "Could not save that decision; try again.")
 
         return _cb
+
+    async def _on_stop(self, interaction: discord.Interaction) -> None:
+        try:
+            await self.bot.handle_fast_review_stop(interaction, self.session_id)
+        except Exception:
+            log.exception("stop review button failed (%s)", self.session_id)
+            await _respond_error(interaction, "Could not stop review cleanly.")

@@ -189,6 +189,7 @@ def make_contact_sheet(
 
     # Tiles.
     if tiles:
+        draw.line([(pad, top_bar + header_h - 8), (width - pad, top_bar + header_h - 8)], fill=(30, 41, 59), width=1)
         y = top_bar + header_h
         label_font = _font(15, bold=False)
         badge_font = _font(13, bold=True)
@@ -197,9 +198,15 @@ def make_contact_sheet(
             col = idx % cols_eff
             x = pad + col * (tile_w + gap)
             ty = y + row * (tile_height + gap)
-            draw.rounded_rectangle([x, ty, x + tile_w - 1, ty + tile_height - 1], radius=10, fill=(30, 41, 59))
+            draw.rounded_rectangle(
+                [x, ty, x + tile_w - 1, ty + tile_height - 1],
+                radius=10,
+                fill=(24, 33, 52),
+                outline=(51, 65, 85),
+                width=1,
+            )
             img = _coerce_image(tile.image)
-            inner_pad = 4
+            inner_pad = 6
             if img is not None:
                 try:
                     img.thumbnail((tile_w - inner_pad * 2, tile_height - inner_pad * 2), Image.Resampling.LANCZOS)
@@ -221,14 +228,20 @@ def make_contact_sheet(
                     bw = int(draw.textlength(tile.badge, font=badge_font)) + 16
                 except Exception:
                     bw = 90
-                draw.rounded_rectangle([x + 8, ty + 8, x + 8 + bw, ty + 30], radius=6, fill=(2, 132, 199))
+                b_low = tile.badge.lower()
+                badge_bg = (
+                    (79, 70, 229) if "drag" in b_low
+                    else (217, 119, 6) if "video" in b_low
+                    else (2, 132, 199)
+                )
+                draw.rounded_rectangle([x + 8, ty + 8, x + 8 + bw, ty + 30], radius=6, fill=badge_bg)
                 draw.text((x + 16, ty + 11), tile.badge, font=badge_font, fill=(255, 255, 255))
 
             if tile.label:
                 bar_h = 26
-                draw.rectangle([x, ty + tile_height - bar_h, x + tile_w - 1, ty + tile_height - 1], fill=(15, 23, 42))
+                draw.rectangle([x + 1, ty + tile_height - bar_h, x + tile_w - 2, ty + tile_height - 2], fill=(15, 23, 42))
                 label = _ellipsize(draw, tile.label, label_font, tile_w - 16)
-                draw.text((x + 8, ty + tile_height - bar_h + 4), label, font=label_font, fill=(226, 232, 240))
+                draw.text((x + 10, ty + tile_height - bar_h + 4), label, font=label_font, fill=(226, 232, 240))
 
     out = io.BytesIO()
     sheet.save(out, format="JPEG", quality=82, optimize=True)

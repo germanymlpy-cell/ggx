@@ -323,16 +323,16 @@ a { color: inherit; }
 
 /* targets table */
 .table-wrap { overflow-x: auto; border-radius: 12px; border: 1px solid rgba(148, 163, 184, 0.12); }
-table { width: 100%; border-collapse: collapse; font-size: 12.5px; min-width: 1060px; }
-thead th { text-align: left; padding: 10px 12px; color: var(--muted); font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; background: rgba(15, 23, 42, 0.85); border-bottom: 1px solid rgba(148, 163, 184, 0.14); white-space: nowrap; }
-thead th:first-child, tbody td:first-child { min-width: 240px; }
-tbody td { padding: 10px 12px; border-bottom: 1px solid rgba(148, 163, 184, 0.07); vertical-align: middle; }
+table { width: 100%; border-collapse: collapse; font-size: 12px; min-width: 780px; }
+thead th { text-align: left; padding: 9px 10px; color: var(--muted); font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; background: rgba(15, 23, 42, 0.85); border-bottom: 1px solid rgba(148, 163, 184, 0.14); white-space: nowrap; }
+thead th:first-child, tbody td:first-child { min-width: 170px; }
+tbody td { padding: 9px 10px; border-bottom: 1px solid rgba(148, 163, 184, 0.07); vertical-align: middle; }
 tbody tr:last-child td { border-bottom: 0; }
 tbody tr:hover { background: rgba(56, 189, 248, 0.04); }
 td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .t-name { font-weight: 600; white-space: nowrap; }
-.t-note { color: var(--faint); font-size: 11px; margin-top: 2px; max-width: 340px; line-height: 1.4; }
-.t-err { max-width: 320px; color: #fca5a5; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.t-note { color: var(--faint); font-size: 11px; margin-top: 2px; max-width: 240px; line-height: 1.35; }
+.t-err { max-width: 210px; color: #fca5a5; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .t-err-none { color: var(--faint); }
 .sitekey { color: #fde68a; background: rgba(251, 191, 36, 0.08); border: 1px solid rgba(251, 191, 36, 0.16); padding: 2px 6px; border-radius: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; white-space: nowrap; }
 
@@ -418,6 +418,7 @@ def _render_dashboard(snap: dict[str, Any]) -> str:
     bot_ready = bool(bot.get("ready"))
     tracker_enabled = bool(tracker.get("enabled", True))
     tracker_running = bool(tracker.get("running"))
+    tracker_paused = bool(tracker.get("paused"))
     tracker_cycles = int(tracker.get("cycles") or 0)
     hsw_init_error = hsw.get("init_error")
     hsw_last_error = hsw.get("last_error")
@@ -532,7 +533,7 @@ def _render_dashboard(snap: dict[str, Any]) -> str:
         cycle_chips = '<div class="empty-ok">No tracker cycle has finished yet.</div>'
     tracker_rows = _kv_rows(
         [
-            ("Status", _pill("Running" if tracker_running else ("Stopped" if tracker_enabled else "Disabled"), "good" if tracker_running else "warn", dot=True)),
+            ("Status", _pill("Paused (review)" if tracker_paused else ("Running" if tracker_running else ("Stopped" if tracker_enabled else "Disabled")), "info" if tracker_paused else ("good" if tracker_running else "warn"), dot=True)),
             ("Cycles completed", _fmt_num(tracker_cycles)),
             ("Last cycle finished", f'<span title="{_esc(_fmt_utc(tracker.get("last_cycle_finished")))}">{_esc(_ago(tracker.get("last_cycle_finished")))}</span>'),
             ("Last cycle duration", f'{_esc(last_cycle.get("duration_seconds", "—"))} s' if last_cycle.get("duration_seconds") is not None else '<span class="v-muted">—</span>'),

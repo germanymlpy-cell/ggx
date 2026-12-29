@@ -203,15 +203,18 @@ class HCaptchaClient:
                 rt.last_success_at = now
                 rt.consecutive_rate_limits = 0
                 rt.cooldown_until = 0.0
+                rt.last_error = None
             elif result.status == "autopass":
                 rt.autopass += 1
                 rt.last_success_at = now
                 rt.consecutive_rate_limits = 0
                 rt.cooldown_until = 0.0
+                rt.last_error = None
             elif result.status == "no_challenge":
                 rt.no_challenge += 1
                 rt.consecutive_rate_limits = 0
                 rt.cooldown_until = 0.0
+                rt.last_error = None
             elif result.status == "rate_limited":
                 rt.rate_limited += 1
                 rt.consecutive_rate_limits += 1
@@ -355,22 +358,29 @@ class HCaptchaClient:
     # ── sync fetch (called in a thread via fetch_async) ──────────────────
     def fetch(self, target: TargetSpec) -> FetchResult:
         t0 = time.time()
-        result: FetchResult
-        proxy: str | None = None
-        network_error = False
-        try:
-            self._pace_target(target)
-            proxy = self._next_proxy()
-            result = self._fetch_inner(target, proxy)
-        except Exception as exc:
-            network_error = True
-            log.debug("fetch error for %s: %r", target.sitekey, exc)
-            result = FetchResult(status="error", error=f"{type(exc).__name__}: {exc}", proxy=proxy)
+        result: FetchResult = FetchResult(status="error", error="no attempt made")
+        max_tries = 2 if len(self.settings.proxy_urls) >= 2 else 1
+        for attempt in range(max_tries):
+            proxy: str | None = None
+            network_error = False
+            if attempt == 0:
+                self._pace_target(target)
+            try:
+                proxy = self._next_proxy()
+                result = self._fetch_inner(target, proxy)
+            except Exception as exc:
+                network_error = True
+                log.debug("fetch error for %s: %r", target.sitekey, exc)
+                result = FetchResult(status="error", error=f"{type(exc).__name__}: {exc}", proxy=proxy)
+            if result.proxy is None:
+                result.proxy = proxy
+            self._mark_proxy(proxy, result, network_error=network_error)
+            transient = network_error or result.status in ("config_failed", "http_error", "bad_json")
+            if not transient or attempt + 1 >= max_tries:
+                break
+            log.debug("retrying %s after %s", target.sitekey, result.error or result.status)
         result.elapsed = round(time.time() - t0, 3)
-        if result.proxy is None:
-            result.proxy = proxy
         self._mark(target, result)
-        self._mark_proxy(proxy, result, network_error=network_error)
         return result
 
     async def fetch_async(self, target: TargetSpec) -> FetchResult:
