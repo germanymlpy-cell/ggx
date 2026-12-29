@@ -206,3 +206,44 @@ class SetupReviewView(discord.ui.View):
                 await _respond_error(interaction, "Could not save that decision; try again.")
 
         return _cb
+
+
+class FastReviewView(discord.ui.View):
+    """Two-button rapid review card for `/review`: Solvable vs Scrap."""
+
+    def __init__(self, bot: Any, session_id: str, index: int, disabled: bool = False) -> None:
+        super().__init__(timeout=900)
+        self.bot = bot
+        self.session_id = session_id
+        self.index = index
+
+        solvable_btn = discord.ui.Button(
+            label="Solvable",
+            style=discord.ButtonStyle.success,
+            emoji="✅",
+            disabled=disabled,
+            row=0,
+        )
+        scrap_btn = discord.ui.Button(
+            label="Scrap",
+            style=discord.ButtonStyle.primary,
+            emoji="📥",
+            disabled=disabled,
+            row=0,
+        )
+        solvable_btn.callback = self._make_callback(True)
+        scrap_btn.callback = self._make_callback(False)
+        self.add_item(solvable_btn)
+        self.add_item(scrap_btn)
+
+    def _make_callback(self, solvable: bool):
+        async def _cb(interaction: discord.Interaction) -> None:
+            try:
+                await self.bot.handle_fast_review_decision(
+                    interaction, self.session_id, self.index, solvable
+                )
+            except Exception:
+                log.exception("fast review button failed (%s #%s)", self.session_id, self.index)
+                await _respond_error(interaction, "Could not save that decision; try again.")
+
+        return _cb

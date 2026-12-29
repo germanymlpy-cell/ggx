@@ -16,7 +16,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from .collector import QuestionMatcher
 from .config import Settings, TargetSpec
@@ -24,7 +24,7 @@ from .hcaptcha import HCaptchaClient
 from .hsw_worker import HswWorker
 from .media import MediaDownloader
 from .models import Challenge
-from .normalize import is_allowed_type, kind_label, type_short
+from .normalize import is_allowed_type, kind_label, type_display, type_short
 from .preview import Tile, compose_task_image, make_contact_sheet
 from .storage import (
     BaseStorage,
@@ -79,6 +79,121 @@ class ReviewSample:
         ]
         return "\n".join(lines)[:1950]
 
+    def card_embed(
+        self,
+        index: int,
+        total: int,
+        *,
+        attachment_name: str | None = None,
+        saved_text: str | None = None,
+        color: int | None = None,
+    ):
+        import discord
+
+        state_txt = {
+            None: "🆕 Unreviewed",
+            True: "✅ Model can solve",
+            False: "❌ Model cannot solve",
+        }[self.variant_solvable]
+        embed_color = color if color is not None else (
+            0x22C55E if self.variant_solvable is True
+            else 0xEF4444 if self.variant_solvable is False
+            else 0x6366F1
+        )
+        embed = discord.Embed(
+            title=self.question[:256],
+            description="Can your solver model solve **this question and structural variant**?",
+            color=embed_color,
+        )
+        embed.set_author(name=f"🧪 Solvability Review · Card {index + 1}/{total}")
+        embed.add_field(
+            name="Type & Source",
+            value=(
+                f"{type_display(self.request_type, self.is_video)} (`{self.request_type}`)\n"
+                f"{self.target_label or self.host} · `{self.sitekey}`"
+            )[:1024],
+            inline=True,
+        )
+        embed.add_field(
+            name="Review State",
+            value=(
+                f"{state_txt}\n"
+                f"Variants reviewed: **{self.reviewed_count}/{self.variant_count}** · `{self.family_state}`"
+            )[:1024],
+            inline=True,
+        )
+        embed.add_field(
+            name="Variant",
+            value=f"`{self.variant_key}` — {self.variant_descriptor}"[:1024],
+            inline=False,
+        )
+        if saved_text:
+            embed.add_field(name="Decision Saved", value=saved_text[:1024], inline=False)
+        else:
+            embed.add_field(
+                name="Policy Impact",
+                value="✅ **Model can solve** skips this variant (`skip_solvable`) · ❌ **Cannot solve** keeps scraping it",
+                inline=False,
+            )
+        if attachment_name:
+            embed.set_image(url=f"attachment://{attachment_name}")
+        embed.set_footer(text="New structural variants get their own review automatically")
+        return embed
+
+    def review_embed(
+        self,
+        index: int,
+        total_hint: int,
+        *,
+        solvable_count: int = 0,
+        scrap_count: int = 0,
+        attachment_name: str | None = None,
+        still_loading: bool = False,
+    ):
+        """Compact, rapid-fire /review card embed with 2 actions: Solvable vs Scrap."""
+        import discord
+
+        current_state = {
+            None: "🆕 Unreviewed",
+            True: "✅ Previously Solvable",
+            False: "📥 Previously Scrap",
+        }[self.variant_solvable]
+        total_txt = f"{total_hint}" if not still_loading else f"{total_hint}+"
+        embed = discord.Embed(
+            title=self.question[:256],
+            description=(
+                f"{type_display(self.request_type, self.is_video)} (`{self.request_type}`) · "
+                f"Source: **{self.target_label or self.host}**"
+            )[:2048],
+            color=0x6366F1,
+        )
+        embed.set_author(name=f"⚡ Fast Review · Card {index + 1} of {total_txt}")
+        embed.add_field(
+            name="Variant",
+            value=f"`{self.variant_key}` — {self.variant_descriptor}"[:1024],
+            inline=True,
+        )
+        embed.add_field(
+            name="DB Status",
+            value=f"{current_state}\n`{self.sitekey}`"[:1024],
+            inline=True,
+        )
+        embed.add_field(
+            name="Register Choice",
+            value=(
+                "✅ **Solvable** → mark solved (skip scraping)   ·   "
+                "📥 **Scrap** → mark unsolvable (queue for scraping)"
+            ),
+            inline=False,
+        )
+        if attachment_name:
+            embed.set_image(url=f"attachment://{attachment_name}")
+        embed.set_footer(
+            text=f"Session tally: {solvable_count} Solvable · {scrap_count} Scrap"
+            + (" · fetching more…" if still_loading else "")
+        )
+        return embed
+
 
 @dataclass
 class ReviewScrapeResult:
@@ -116,7 +231,9 @@ async def _render_preview(
     tiles: list[Tile] = []
     try:
         async with MediaDownloader(settings) as downloader:
-            downloaded = await downloader.download_challenge(challenge, temp_dir)
+            downloaded = await downloader.download_challenge(
+                challenge, temp_dir, include_examples=False
+            )
         for i, entry in enumerate(downloaded.tasks[:2]):
             image = None
             bg_file = entry.get("bg_file", "")
@@ -140,8 +257,7 @@ async def _render_preview(
 
     header = [
         challenge.question,
-        f"{type_short(challenge.request_type, challenge.is_video)}  •  captured from {challenge.sitekey}",
-        f"variant {variant.key}  •  {variant.descriptor}",
+        f"{type_display(challenge.request_type, challenge.is_video)}  ·  variant {variant.key}  ·  {variant.descriptor}",
     ]
     try:
         preview = await asyncio.to_thread(
@@ -165,13 +281,14 @@ async def scrape_review_samples(
     include_reviewed: bool = False,
     time_limit: float | None = None,
     max_attempts: int | None = None,
+    on_sample: Callable[[ReviewSample], Awaitable[None] | None] | None = None,
 ) -> ReviewScrapeResult:
     """Scrape up to `samples` distinct question+format variants for review."""
     result = ReviewScrapeResult()
     started = time.monotonic()
     limit_s = float(time_limit or settings.setup_time_limit_seconds)
     limit_attempts = int(max_attempts or settings.setup_max_attempts)
-    want = max(1, min(int(samples), 10))
+    want = max(1, min(int(samples), 25))
 
     if sitekey:
         targets = [t for t in settings.targets if t.sitekey == sitekey]
@@ -317,6 +434,10 @@ async def scrape_review_samples(
             tasks_in_sample=n_tasks,
         )
         result.samples.append(sample)
+        if on_sample is not None:
+            res_cb = on_sample(sample)
+            if asyncio.iscoroutine(res_cb):
+                await res_cb
         log.info(
             "setup sample %d/%d: [%s] %s (%s, variant %s) via %s",
             len(result.samples), want, challenge.kind, challenge.question[:60], challenge.sitekey,

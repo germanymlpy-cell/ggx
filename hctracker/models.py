@@ -118,7 +118,7 @@ class CollectedTask:
     sitekey: str
     host: str
     target_label: str
-    task_dir: str  # relative to job dir, e.g. "tasks/task_0001"
+    task_dir: str  # relative to job dir, e.g. "image_label_area_select/task_1798481151718_794"
     files: list[dict[str, Any]] = field(default_factory=list)  # [{"name": ..., "bytes": ..., "role": ...}]
     total_bytes: int = 0
     task_entries: list[dict[str, Any]] = field(default_factory=list)  # per tasklist item metadata

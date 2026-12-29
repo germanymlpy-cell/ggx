@@ -52,15 +52,15 @@ services:
       - key: AUTO_COLLECT_VIDEO_CAP
         value: "10"
       - key: HSW_WORKERS
-        value: "2"
+        value: "1"
       - key: HSW_HEADLESS_CHANNEL
         value: chromium-headless-shell
       - key: HSW_SINGLE_PROCESS
         value: "true"
       - key: HSW_RECYCLE_SOLVES
-        value: "25"
+        value: "20"
       - key: HSW_RECYCLE_SECONDS
-        value: "600"
+        value: "480"
       - key: COLLECT_MAX_ATTEMPTS
         value: "2000"
       - key: COLLECT_TIME_LIMIT_SECONDS
@@ -68,11 +68,11 @@ services:
       - key: COLLECT_MAX_TOTAL_MB
         value: "180"
       - key: COLLECT_WORKERS
-        value: "3"
+        value: "2"
       - key: SOLVABLE_POLICY
         value: skip_solvable
       - key: SCRAP_WORKERS
-        value: "3"
+        value: "2"
       - key: SCRAP_TIME_LIMIT_SECONDS
         value: "240"
       - key: SCRAP_MAX_ATTEMPTS
@@ -98,7 +98,7 @@ services:
       - key: HCAPTCHA_MAX_DELAY
         value: "0.45"
       - key: HCAPTCHA_TIMEOUT
-        value: "25"
+        value: "20"
       - key: PROXY_URLS
         sync: false
       - key: PROXY_COOLDOWN_SECONDS
@@ -110,4 +110,4 @@ services:
       - key: LOG_LEVEL
         value: INFO
       - key: APP_VERSION
-        value: "1.6.1"
+        value: "1.6.2"

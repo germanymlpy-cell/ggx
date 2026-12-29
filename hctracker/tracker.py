@@ -129,7 +129,7 @@ class Tracker:
             return self.state.last_cycle
         random.shuffle(jobs)
 
-        sem = asyncio.Semaphore(max(1, min(4, int(self.settings.tracker_samples_per_target) * len(targets))))
+        sem = asyncio.Semaphore(max(1, min(3, int(self.settings.tracker_samples_per_target) * len(targets))))
         stats: dict[str, Any] = {
             "attempts": 0,
             "challenges": 0,

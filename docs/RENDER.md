@@ -187,14 +187,15 @@ Default `/scrap` budget: `SCRAP_TIME_LIMIT_SECONDS=240`, `SCRAP_MAX_ATTEMPTS=600
 
 ## 10. Resource notes (Render 512 MB)
 
-- **Playwright worker pool:** `HSW_WORKERS=2` background threads (lanes), each owning one browser, serve the tracker, HSW solves, video frame extraction and all collection workers concurrently. Each lane is tuned for 512 MB:
+- **Playwright worker pool:** `HSW_WORKERS=1` background thread (lane) by default on 512 MB Render containers, owning one browser for tracker, HSW solves, video frame extraction and all collection workers. Tuned for 512 MB:
   - prefers the `chromium-headless-shell` channel (falls back to full Chromium automatically if unavailable);
   - runs `--single-process --no-zygote` by default (`HSW_SINGLE_PROCESS=true`) and falls back to multi-process mode after repeated failures;
   - blocks every page network request except a local stub document (`hsw.js` is fetched from Python and injected from memory);
-  - pings the page before reuse, force-restarts after a crash, and recycles the browser after `HSW_RECYCLE_SOLVES=25` solves or `HSW_RECYCLE_SECONDS=600` seconds;
+  - pings the page before reuse, force-restarts after a crash, and recycles the browser after `HSW_RECYCLE_SOLVES=20` solves or `HSW_RECYCLE_SECONDS=480` seconds;
+  - automatically caps `HSW_WORKERS` to `1` when cgroup RAM ≤ 640 MB unless `HSW_FORCE_MULTI=true` is set;
   - env overrides: `HSW_WORKERS`, `HSW_HEADLESS_CHANNEL`, `HSW_SINGLE_PROCESS`, `HSW_RECYCLE_SOLVES`, `HSW_RECYCLE_SECONDS`.
-- **Fetch workers:** `COLLECT_WORKERS=3` is used by `/collect`, the alert **Scrap** button, the auto queue and CLI `collect`; `SCRAP_WORKERS=3` by `/scrap` (min 2, max 8). Extra workers are lightweight `HCaptchaClient.clone()` instances, not extra browsers. Clones share version cache, per-target 429 cooldowns, proxy rotation and per-target request pacing (`HCAPTCHA_MIN_DELAY`..`HCAPTCHA_MAX_DELAY`), so workers overlap network/HSW/media work across sitekeys without multiplying the request rate to one sitekey.
-- **Memory tuning on 512 MB:** if the service restarts/OOMs with two browsers, set `HSW_WORKERS=1` first, then lower `COLLECT_WORKERS`/`SCRAP_WORKERS` to 2. On larger instances 3–4 HSW lanes are possible. CLI `--workers` accepts up to 8.
+- **Fetch workers:** `COLLECT_WORKERS=2` in `render.yaml` (`3` default) is used by `/collect`, the alert **Scrap** button, the auto queue and CLI `collect`; `SCRAP_WORKERS=2` in `render.yaml` (`3` default) by `/scrap`. Extra workers are lightweight `HCaptchaClient.clone()` instances, not extra browsers.
+- **Memory tuning on 512 MB:** `HSW_WORKERS=1` keeps total container RSS comfortably inside 512 MB. On paid Starter/Standard instances (`HSW_WORKERS=2`–`4`), multiple HSW lanes run concurrently.
 - Media is streamed and written to `TMP_DIR` (`/tmp/hctracker`), never held in memory as a whole batch; each task is capped by `MAX_MEDIA_FILE_BYTES` (5 MB) and `MAX_MEDIA_BYTES_PER_TASK` (6 MB), and total job bytes by `COLLECT_MAX_TOTAL_MB` (180 MB) / ZIP capacity.
 - Startup and every 30 minutes remove stale temp job/notify/setup directories.
 - **Proxies (optional):** `PROXY_URLS` accepts HTTP/SOCKS URLs, comma- or newline-separated (or use `PROXY_FILE`). Both sticky residential sessions (same exit IP across requests in the session) and rotating endpoints (new exit IP per request) pass the full `checksiteconfig → HSW → getcaptcha` flow; validate a proxy with `python -m hctracker probe --samples 1` before enabling it. Workers rotate round-robin across the list; a proxy cooling down after 429/5xx/bad JSON/network errors is skipped (`PROXY_COOLDOWN_SECONDS=60` doubling to `PROXY_MAX_COOLDOWN_SECONDS=600`) and reset on success. Proxy URLs/credentials are never logged; only position numbers (`proxy #3 of 102 cooling down ...`) and secret-free pool stats appear in logs/dashboard/`/status`.

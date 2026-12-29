@@ -419,69 +419,16 @@ def _task_disk_bytes(job_dir: Path, task: CollectedTask) -> int:
 
 
 def _task_estimate(job_dir: Path, task: CollectedTask) -> int:
-    # bytes + local/central zip headers + estimate for meta.json/payload.json entries
-    return _task_disk_bytes(job_dir, task) + 512 + 160 * max(1, len(task.files))
+    # bytes + local/central zip headers + info.json overhead
+    return _task_disk_bytes(job_dir, task) + 256 + 128 * max(1, len(task.files))
 
 
-def _build_info_json(
-    included: list[CollectedTask],
-    groups: list[list[CollectedTask]],
-    part_no: int,
-    total_parts: int,
-    request: CollectRequest,
-    info_extra: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    counts = count_kinds(included)
-    question_field = included[0].question if included else (request.question or "no tasks collected")
-    site_counts: dict[str, dict[str, Any]] = {}
-    q_counts: dict[str, int] = {}
-    for task in included:
-        sc = site_counts.setdefault(
-            task.sitekey,
-            {"sitekey": task.sitekey, "host": task.host, "label": task.target_label, "count": 0},
-        )
-        sc["count"] += 1
-        q_counts[task.question] = q_counts.get(task.question, 0) + 1
-    group = groups[part_no - 1] if 0 < part_no <= len(groups) else []
-    info: dict[str, Any] = {
-        "batch_id": request.job_id,
-        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "question": question_field,
-        "question_requested": request.question,
-        "type": types_string(included),
-        "captured_from": sorted(site_counts.values(), key=lambda s: (-s["count"], s["sitekey"])),
-        "total_tasks": len(included),
-        "counts": counts,
-        "part": part_no,
-        "parts": total_parts,
-        "tasks_in_part": len(group),
-        "question_counts": dict(sorted(q_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
-        "tasks": [task.to_metadata() for task in group],
-        "notes": (
-            "Unlabeled hCaptcha tasks captured for training. Answer labels are not included. "
-            "Each task folder contains payload.json (raw challenge JSON), meta.json and media."
-        ),
-    }
-    if info_extra:
-        info.update(info_extra)
-    return info
-
-
-ZIP_README = """hCaptcha per-question task collection
-====================================
-This ZIP contains tasks for ONE question only.
-Structure:
-  info.json                     per-question metadata for this ZIP part
-                                (question, type, captured_from sitekeys, counts)
-  tasks/task_0001/
-      payload.json              raw hCaptcha getcaptcha JSON (URIs, entities, request_config...)
-      meta.json                 normalized metadata (question, type, captured from sitekey, files)
-      task_00_bg.jpeg/.webm     task image/video
-      task_00_entity_0.png      drag & drop pieces (with coords/size in meta.json)
-
-Only image_drag_drop and image_label_area_select (including video) challenges are included.
-Default quota per question: 60 tasks (normal) / 10 tasks (video).
-"""
+def progress_bar(done: int, total: int, width: int = 14) -> str:
+    if total <= 0:
+        return "▱" * width
+    ratio = max(0.0, min(1.0, float(done) / float(total)))
+    filled = int(round(ratio * width))
+    return "▰" * filled + "▱" * (width - filled)
 
 
 def _zip_name(job_dir: Path, part_no: int, total_parts: int) -> str:
@@ -494,17 +441,17 @@ def pack_tasks_into_zips(
     *,
     upload_limit_bytes: int,
     max_parts: int,
-    build_info: Callable[[list[CollectedTask], list[list[CollectedTask]], int, int], dict[str, Any]],
+    build_info: Callable[[list[CollectedTask], list[list[CollectedTask]], int, int], dict[str, Any]] | None = None,
 ) -> tuple[list[ZipPart], list[CollectedTask], int]:
     """Greedily pack tasks into ZIP parts <= upload_limit_bytes.
 
-    Returns (parts, included_tasks, skipped_count). `build_info(included, groups, part_no, total_parts)`
-    must return the info.json dict for that part. All media is already on disk in
-    job_dir/tasks/...; this function only reads it.
+    Writes each challenge directory (`<request_type>/task_<ms>_<suffix>/`)
+    directly into the ZIP so extracting merges cleanly into `dataset/`.
+    Returns (parts, included_tasks, skipped_count).
     """
     if not tasks:
         return [], [], 0
-    reserve = 192 * 1024
+    reserve = 16 * 1024
     budget = max(250_000, int(upload_limit_bytes) - reserve)
     zips_dir = job_dir / "zips"
     zips_dir.mkdir(parents=True, exist_ok=True)
@@ -549,8 +496,6 @@ def pack_tasks_into_zips(
         for gi, group in enumerate(groups):
             part_no = gi + 1
             path = zips_dir / _zip_name(job_dir, part_no, total_parts)
-            info = build_info(included, groups, part_no, total_parts)
-            info_bytes = json.dumps(info, ensure_ascii=False, indent=2).encode("utf-8")
             with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as zf:
                 for task in group:
                     tdir = job_dir / task.task_dir
@@ -560,8 +505,10 @@ def pack_tasks_into_zips(
                             continue
                         arcname = f"{task.task_dir}/{f['name']}"
                         zf.write(src, arcname=arcname)
-                zf.writestr("info.json", info_bytes)
-                zf.writestr("README.txt", ZIP_README)
+                if build_info is not None:
+                    info = build_info(included, groups, part_no, total_parts)
+                    info_bytes = json.dumps(info, ensure_ascii=False, indent=2).encode("utf-8")
+                    zf.writestr("info.json", info_bytes)
             size = path.stat().st_size
             parts.append(ZipPart(index=part_no, path=path, size_bytes=size, task_ids=[t.index for t in group], task_count=len(group)))
             if size > upload_limit_bytes:
@@ -731,7 +678,7 @@ def compose_messages(
     skipped_tasks: int = 0,
     reference_summary: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Build Discord message payloads (content fallback + embed + file paths)."""
+    """Build Discord message payloads (content fallback + polished embed + file paths)."""
     total_requested = request.effective_total()
     if not tasks:
         q_line = request.question or "(no question given)"
@@ -758,37 +705,52 @@ def compose_messages(
             )
         lines.append("Run `/collect` or `/scrap` again in a moment (or enable proxies / raise the time limit).")
         files = [preview_path] if preview_path and preview_path.is_file() else []
+        stat_bits = [
+            f"Attempts: **{progress.get('attempts', 0):,}**",
+            f"Autopass: **{progress.get('autopass', 0)}**",
+            f"Other question: **{progress.get('skipped_question', 0)}**",
+            f"Solvable skipped: **{progress.get('skipped_policy', 0)}**",
+            f"429s: **{progress.get('rate_limited', 0)}** · Errors: **{progress.get('errors', 0)}**",
+        ]
         embed: dict[str, Any] = {
-            "title": "⚠️ hCaptcha collection finished with no tasks",
+            "author": {"name": "⚠️ Collection Finished · No Tasks"},
+            "title": _clip_text(q_line, 256),
             "color": COLOR_COLLECT_EMPTY,
-            "description": f"**{_clip_text(q_line, 400)}**",
+            "description": "No matching challenges were captured before hitting the run limit.",
             "fields": [
                 {
-                    "name": "Type",
-                    "value": "none captured (only image_drag_drop and image_label_area_select are collected)",
-                    "inline": False,
-                },
-                {
-                    "name": "Captured from",
-                    "value": _clip_text(request.sitekey or "all enabled targets"),
+                    "name": "Target Scope",
+                    "value": _clip_text(f"`{request.sitekey}`" if request.sitekey else "All enabled targets"),
                     "inline": True,
                 },
-                {"name": "Attempts", "value": _clip_text(attempts_line), "inline": False},
+                {
+                    "name": "Allowed Types",
+                    "value": "`image_drag_drop` · `image_label_area_select`",
+                    "inline": True,
+                },
+                {"name": "Attempt Breakdown", "value": _clip_text(" · ".join(stat_bits)), "inline": False},
             ],
             "footer": {
                 "text": _clip_text(
-                    f"job {request.job_id} · one question per ZIP set · nothing was uploaded", 2048
+                    f"Job {request.job_id} · Nothing uploaded · Temp files cleaned", 2048
                 )
             },
         }
         if reference_summary:
             embed["fields"].append(
-                {"name": "Reference", "value": _clip_text(reference_line(reference_summary)), "inline": False}
+                {
+                    "name": "Reference Match",
+                    "value": _clip_text(
+                        f"{reference_line(reference_summary)}\n"
+                        f"Checked **{progress.get('reference_checked', 0)}** image(s), **0** matched."
+                    ),
+                    "inline": False,
+                }
             )
         embed["fields"].append(
             {
-                "name": "Next",
-                "value": "Run `/collect` or `/scrap` again in a moment (or enable proxies / raise the time limit).",
+                "name": "Suggestion",
+                "value": "Re-run `/collect` or `/scrap`, widen `sitekey`, or pass `force:true` if skipped by policy.",
                 "inline": False,
             }
         )
@@ -804,6 +766,7 @@ def compose_messages(
     sites = _sites_line(site_counts)
     n = len(tasks)
     incomplete = n < total_requested
+    pct = int(round(100.0 * n / max(1, total_requested)))
     counts_txt = counts_line(included_counts)
     tasks_line = f"tasks: {n}/{total_requested}" + (" (stopped early)" if incomplete else "") + f"  •  {counts_txt}"
     zip_bytes = sum(p.size_bytes for p in parts)
@@ -812,16 +775,7 @@ def compose_messages(
         f"  •  {skipped_tasks} task(s) skipped while packing" if skipped_tasks else ""
     )
 
-    header_tail = f"reference match  •  {n} tasks" if reference_summary else f"{n} tasks"
     question_title = tasks[0].question
-    header_lines = [
-        question_title,
-        f"{type_str}  •  captured from {sites}",
-        f"{header_tail}  •  {counts_txt}",
-    ]
-    if reference_summary:
-        header_lines.append(reference_line(reference_summary))
-
     question_line = f"question: {question_title}"
     lines = [
         "**hCaptcha question collected**",
@@ -843,8 +797,9 @@ def compose_messages(
         if reference_summary:
             extra += f", reference checked {progress.get('reference_checked', 0)} / rejected {progress.get('reference_rejected', 0)}"
         early_note = (
-            f"Stopped early (attempts {progress.get('attempts', 0)}, rate-limited {progress.get('rate_limited', 0)}, "
-            f"errors {progress.get('errors', 0)}{extra}) — rerun the command to top up."
+            f"Stopped early after {progress.get('attempts', 0)} attempts "
+            f"(429s: {progress.get('rate_limited', 0)}, errors: {progress.get('errors', 0)}{extra}). "
+            "Re-run to collect more."
         )
         lines.append(f"note: {early_note}")
 
@@ -859,38 +814,41 @@ def compose_messages(
     rest_zips = zip_paths[remaining_slots:]
     first_files.extend(first_zips)
 
-    # Rich result embed (same visual language as the new-challenge alerts).
-    archives_txt = f"{len(parts)} ZIP part(s) · {zip_mb:.1f} MB"
+    req_types = sorted({t.request_type for t in tasks})
+    layout_preview = ", ".join(f"`{rt}/task_*/`" for rt in req_types)
+    archives_txt = f"**{len(parts)}** ZIP part(s) · **{zip_mb:.1f} MB**\nLayout: {layout_preview}"
     if skipped_tasks:
-        archives_txt += f" · {skipped_tasks} task(s) skipped while packing"
+        archives_txt += f"\nSkipped oversized: {skipped_tasks}"
+    source_lines = "\n".join(
+        f"`{sk}` ({cnt})" for sk, cnt in sorted(site_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:4]
+    )
+    if len(site_counts) > 4:
+        source_lines += f"\n+{len(site_counts) - 4} more"
+
     embed = {
-        "title": "⚠️ hCaptcha question collected — stopped early" if incomplete else "✅ hCaptcha question collected",
+        "author": {"name": "⚠️ Question Collected · Stopped Early" if incomplete else "✅ Question Collected"},
+        "title": _clip_text(question_title, 256),
         "color": COLOR_COLLECT_PARTIAL if incomplete else COLOR_COLLECT_DONE,
-        "description": f"**{_clip_text(question_title, 400)}**",
+        "description": _clip_text(
+            f"`{progress_bar(n, total_requested)}` **{pct}%** · **{n}/{total_requested} tasks**\n{counts_txt}",
+            2048,
+        ),
         "fields": [
-            {"name": "Type", "value": _clip_text(type_str), "inline": True},
-            {"name": "Captured from", "value": _clip_text(sites), "inline": True},
-            {
-                "name": "Tasks",
-                "value": _clip_text(
-                    f"{n}/{total_requested}" + (" (stopped early)" if incomplete else "") + f"\n{counts_txt}"
-                ),
-                "inline": True,
-            },
-            {"name": "Archives", "value": _clip_text(archives_txt), "inline": False},
+            {"name": "Format & Sources", "value": _clip_text(f"{type_str}\n{source_lines}"), "inline": True},
+            {"name": "Archives", "value": _clip_text(archives_txt), "inline": True},
         ],
         "footer": {
             "text": _clip_text(
-                f"job {request.job_id} · one question per ZIP set · temp files deleted after send", 2048
+                f"Job {request.job_id} · One question per archive · Temp files cleaned after send", 2048
             )
         },
     }
     if reference_summary:
         embed["fields"].append(
-            {"name": "Reference", "value": _clip_text(reference_line(reference_summary)), "inline": False}
+            {"name": "Reference Match", "value": _clip_text(reference_line(reference_summary)), "inline": False}
         )
     if incomplete and early_note:
-        embed["fields"].append({"name": "Note", "value": _clip_text(early_note), "inline": False})
+        embed["fields"].append({"name": "Early Stop Details", "value": _clip_text(early_note), "inline": False})
     if first_files and preview_path is not None and first_files[0] == preview_path:
         embed["image"] = {"url": f"attachment://{preview_path.name}"}
     messages.append({"content": _truncate_content(lines), "embed": embed, "files": first_files})
@@ -911,12 +869,13 @@ def compose_messages(
         if len(chunk) == 1:
             content += f"  •  {chunk_mb:.1f} MB"
         part_embed = {
-            "title": f"📦 ZIP parts {start}–{end} of {len(zip_paths)}",
+            "author": {"name": f"📦 Archive Parts {start}–{end} of {len(zip_paths)}"},
+            "title": _clip_text(question_title, 256),
             "color": COLOR_COLLECT_ZIPS,
             "description": _clip_text(
-                f"**{question_title}**\njob `{request.job_id}` · {chunk_mb:.1f} MB in this message", 4096
+                f"Uploading parts **{start}–{end}** of **{len(zip_paths)}** · **{chunk_mb:.1f} MB**", 2048
             ),
-            "footer": {"text": "one question per ZIP set · temp files deleted after send"},
+            "footer": {"text": f"Job {request.job_id} · One question per archive · Temp files cleaned"},
         }
         messages.append({"content": content, "embed": part_embed, "files": chunk})
         sent_zips += len(chunk)
@@ -1345,11 +1304,16 @@ class Collector:
                                     shutil.rmtree(staging, ignore_errors=True)
                                 else:
                                     next_index = len(tasks) + 1
-                                    task_dir_rel = f"tasks/task_{next_index:04d}"
+                                    ts_ms = int((challenge.fetched_at or time.time()) * 1000)
+                                    rand_suffix = random.randint(100, 999)
+                                    req_slug = _safe_slug(challenge.request_type) or "unknown"
+                                    task_dir_rel = f"{req_slug}/task_{ts_ms}_{rand_suffix}"
                                     task_dir = job_dir / task_dir_rel
+                                    while task_dir.exists():
+                                        rand_suffix += 1
+                                        task_dir_rel = f"{req_slug}/task_{ts_ms}_{rand_suffix}"
+                                        task_dir = job_dir / task_dir_rel
                                     task_dir.parent.mkdir(parents=True, exist_ok=True)
-                                    if task_dir.exists():
-                                        shutil.rmtree(task_dir, ignore_errors=True)
                                     shutil.move(str(staging), str(task_dir))
                                     ref_match = None
                                     if reference_fp is not None and downloaded.tasks:
@@ -1374,22 +1338,23 @@ class Collector:
                                         variant_descriptor=variant.descriptor,
                                         reference_match=ref_match,
                                     )
-                                    # Persist raw payload + normalized metadata alongside media.
-                                    payload_bytes = json.dumps(
-                                        challenge.payload, ensure_ascii=False, separators=(",", ":")
-                                    ).encode("utf-8")
-                                    (task_dir / "payload.json").write_bytes(payload_bytes)
-                                    task.files.append({"name": "payload.json", "bytes": len(payload_bytes), "role": "payload"})
-                                    meta_obj = task.to_metadata()
-                                    meta_obj["captured_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-                                    meta_bytes = json.dumps(meta_obj, ensure_ascii=False, indent=2).encode("utf-8")
-                                    (task_dir / "meta.json").write_bytes(meta_bytes)
-                                    task.files.append({"name": "meta.json", "bytes": len(meta_bytes), "role": "meta"})
-                                    task.total_bytes += len(payload_bytes) + len(meta_bytes)
+                                    # Write per-challenge info.json matching dataset/<type>/task_*/info.json.
+                                    info_obj = {
+                                        "request_type": challenge.request_type,
+                                        "question": challenge.question,
+                                        "timestamp": int(challenge.fetched_at or time.time()),
+                                        "pieces_count": challenge.task_count,
+                                        "example_images": list(downloaded.example_images),
+                                        "example_urls": list(downloaded.example_urls),
+                                    }
+                                    info_bytes = json.dumps(info_obj, ensure_ascii=False, indent=4).encode("utf-8")
+                                    (task_dir / "info.json").write_bytes(info_bytes)
+                                    task.files.append({"name": "info.json", "bytes": len(info_bytes), "role": "info"})
+                                    task.total_bytes += len(info_bytes)
 
                                     tasks.append(task)
                                     counts[challenge.kind] = counts.get(challenge.kind, 0) + 1
-                                    state["bytes"] += downloaded.total_bytes + len(payload_bytes) + len(meta_bytes)
+                                    state["bytes"] += downloaded.total_bytes + len(info_bytes)
                                     progress.accepted = len(tasks)
                                     progress.bytes_downloaded += downloaded.total_bytes
                                     tstat["accepted"] += 1
@@ -1442,8 +1407,7 @@ class Collector:
         header_head = tasks[0].question if tasks else f"No tasks collected — {request.question or 'question batch'}"
         preview_header = [
             header_head,
-            f"{types_string(tasks)}  •  captured from {_sites_line(site_counts)}",
-            f"{len(tasks)}/{total} tasks  •  {counts_line(included_counts)}",
+            f"{types_string(tasks)}  ·  {len(tasks)}/{total} tasks  ·  {counts_line(included_counts)}",
         ]
         preview_path = job_dir / "preview.jpg"
 
@@ -1465,9 +1429,6 @@ class Collector:
         except Exception:
             preview_path = None  # type: ignore[assignment]
 
-        def build_info(included: list[CollectedTask], groups: list[list[CollectedTask]], part_no: int, total_parts: int) -> dict[str, Any]:
-            return _build_info_json(included, groups, part_no, total_parts, request)
-
         # Zipping 60 tasks can take several seconds of CPU/disk work: run it off
         # the event loop so button clicks, slash commands and heartbeats stay responsive.
         parts, included_tasks, skipped_pack = await asyncio.to_thread(
@@ -1476,21 +1437,16 @@ class Collector:
             tasks,
             upload_limit_bytes=self.settings.upload_limit_bytes,
             max_parts=self.settings.discord_max_zip_parts,
-            build_info=build_info,
         )
         # If packing dropped tasks, recompute preview header and progress counts.
         if len(included_tasks) != len(tasks):
             log.warning("packing dropped %d task(s); included=%d", len(tasks) - len(included_tasks), len(included_tasks))
             tasks = included_tasks
             included_counts = count_kinds(tasks)
-            site_counts = {}
-            for task in tasks:
-                site_counts[task.sitekey] = site_counts.get(task.sitekey, 0) + 1
             header_head = tasks[0].question if tasks else f"No tasks collected — {request.question or 'question batch'}"
             preview_header = [
                 header_head,
-                f"{types_string(tasks)}  •  captured from {_sites_line(site_counts)}",
-                f"{len(tasks)}/{total} tasks  •  {counts_line(included_counts)}",
+                f"{types_string(tasks)}  ·  {len(tasks)}/{total} tasks  ·  {counts_line(included_counts)}",
             ]
             try:
                 await asyncio.to_thread(render_preview, tasks, preview_header)

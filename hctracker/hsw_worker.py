@@ -33,12 +33,14 @@ Env overrides:
 from __future__ import annotations
 
 import base64
+import gc
 import logging
 import os
 import queue
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import jwt
@@ -65,21 +67,58 @@ def _env_bool(name: str, default: bool) -> bool:
     return raw in ("1", "true", "yes", "on")
 
 
+def _container_memory_limit_mb() -> float | None:
+    """Best-effort Linux cgroup memory limit in MiB (None if unbounded/unavailable)."""
+    for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            raw = Path(path).read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if not raw or raw == "max":
+            continue
+        try:
+            val = int(raw)
+        except ValueError:
+            continue
+        # Ignore kernel sentinel values (~2^63) for unlimited cgroups.
+        if 0 < val < (64 * 1024 * 1024 * 1024):
+            return val / (1024 * 1024)
+    return None
+
+
+def _process_rss_mb() -> float | None:
+    """Best-effort current process RSS in MiB on Linux."""
+    try:
+        for line in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
+            if line.startswith("VmRSS:"):
+                kb = int(line.split()[1])
+                return round(kb / 1024.0, 1)
+    except Exception:
+        pass
+    return None
+
+
 LAUNCH_ARGS = [
     "--no-sandbox",
     "--disable-dev-shm-usage",
     "--disable-gpu",
     "--disable-background-networking",
+    "--disable-background-timer-throttling",
+    "--disable-breakpad",
+    "--disable-component-update",
+    "--disable-domain-reliability",
     "--disable-extensions",
     "--disable-default-apps",
+    "--disable-renderer-backgrounding",
     "--disable-sync",
     "--disable-translate",
     "--metrics-recording-only",
     "--mute-audio",
     "--no-first-run",
+    "--no-pings",
     "--hide-scrollbars",
     "--disable-features=Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints,site-per-process,IsolateOrigins,IsolateSandboxedIframes",
-    "--js-flags=--max-old-space-size=128",
+    "--js-flags=--max-old-space-size=192",
     "--renderer-process-limit=1",
     "--disable-site-isolation-trials",
 ]
@@ -155,8 +194,23 @@ class HswWorker:
 
     def __init__(self, workers: int | None = None) -> None:
         if workers is None:
-            workers = _env_int("HSW_WORKERS", 2)
-        self._worker_count = max(1, min(8, int(workers)))
+            workers = _env_int("HSW_WORKERS", 1)
+        count = max(1, min(8, int(workers)))
+        self._memory_limit_mb = _container_memory_limit_mb()
+        if (
+            self._memory_limit_mb is not None
+            and self._memory_limit_mb <= 640
+            and count > 1
+            and not _env_bool("HSW_FORCE_MULTI", False)
+        ):
+            log.warning(
+                "container memory limit is %.0f MB; capping HSW_WORKERS from %d to 1 to avoid OOM restarts "
+                "(set HSW_FORCE_MULTI=true to override)",
+                self._memory_limit_mb,
+                count,
+            )
+            count = 1
+        self._worker_count = count
         self._jobs: "queue.Queue[dict[str, Any] | None]" = queue.Queue()
         self._lanes: list[_HswLane] = [_HswLane(index=i) for i in range(self._worker_count)]
         self._lock = threading.Lock()
@@ -166,8 +220,8 @@ class HswWorker:
         # Memory/lifecycle tuning (read once at construction/worker start).
         self._headless_channel = os.environ.get("HSW_HEADLESS_CHANNEL", "chromium-headless-shell").strip()
         self._single_process = _env_bool("HSW_SINGLE_PROCESS", True)
-        self._recycle_solves = max(1, _env_int("HSW_RECYCLE_SOLVES", 25))
-        self._recycle_seconds = max(30, _env_int("HSW_RECYCLE_SECONDS", 600))
+        self._recycle_solves = max(1, _env_int("HSW_RECYCLE_SOLVES", 20))
+        self._recycle_seconds = max(30, _env_int("HSW_RECYCLE_SECONDS", 480))
         self._modes = self._build_modes()
 
     def _build_modes(self) -> list[tuple[str | None, list[str], str]]:
@@ -263,6 +317,8 @@ class HswWorker:
             "last_solve_seconds": round(max((lane.last_solve_seconds for lane in lanes), default=0.0), 3),
             "last_error": last_error,
             "init_error": init_errors[0] if init_errors else None,
+            "memory_limit_mb": round(self._memory_limit_mb, 1) if self._memory_limit_mb is not None else None,
+            "rss_mb": _process_rss_mb(),
         }
 
     # ── public API ───────────────────────────────────────────────────────
@@ -326,6 +382,7 @@ class HswWorker:
             browser = None
             pw = None
             lane.loaded_path = None
+            gc.collect()
 
         def _route(route) -> None:
             # The page only needs a document context for injected hsw.js;

@@ -122,7 +122,7 @@ class Settings:
     reference_max_side: int = 512
     reference_jpeg_quality: int = 78
     # hCaptcha network
-    hsw_workers: int = 2  # persistent Playwright worker threads (each owns one browser)
+    hsw_workers: int = 1  # persistent Playwright worker thread (1 fits 512 MB Render containers)
     hcaptcha_min_delay: float = 0.20
     hcaptcha_max_delay: float = 0.45
     hcaptcha_timeout: float = 25.0
@@ -140,7 +140,7 @@ class Settings:
     targets: list[TargetSpec] = field(default_factory=list)
     # Misc
     log_level: str = "INFO"
-    app_version: str = "1.6.1"
+    app_version: str = "1.6.2"
 
     @property
     def upload_limit_bytes(self) -> int:
@@ -261,7 +261,7 @@ def load_settings(env_file: str | Path = ".env") -> Settings:
         setup_max_attempts=max(10, _env_int("SETUP_MAX_ATTEMPTS", 120)),
         reference_max_side=max(128, min(1024, _env_int("REFERENCE_MAX_SIDE", 512))),
         reference_jpeg_quality=max(40, min(95, _env_int("REFERENCE_JPEG_QUALITY", 78))),
-        hsw_workers=max(1, min(8, _env_int("HSW_WORKERS", 2))),
+        hsw_workers=max(1, min(8, _env_int("HSW_WORKERS", 1))),
         hcaptcha_min_delay=max(0.0, _env_float("HCAPTCHA_MIN_DELAY", 0.20)),
         hcaptcha_max_delay=max(0.0, _env_float("HCAPTCHA_MAX_DELAY", 0.45)),
         hcaptcha_timeout=max(5.0, _env_float("HCAPTCHA_TIMEOUT", 25.0)),
@@ -275,7 +275,7 @@ def load_settings(env_file: str | Path = ".env") -> Settings:
         max_media_file_bytes=max(200_000, _env_int("MAX_MEDIA_FILE_BYTES", 5_000_000)),
         targets=_parse_targets(),
         log_level=os.environ.get("LOG_LEVEL", "INFO").upper(),
-        app_version=os.environ.get("APP_VERSION", "1.6.1").strip() or "1.6.1",
+        app_version=os.environ.get("APP_VERSION", "1.6.2").strip() or "1.6.2",
     )
     if s.hcaptcha_max_delay < s.hcaptcha_min_delay:
         s.hcaptcha_max_delay = s.hcaptcha_min_delay

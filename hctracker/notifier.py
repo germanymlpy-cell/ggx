@@ -19,7 +19,7 @@ from .config import Settings
 from .hsw_worker import HswWorker
 from .media import MediaDownloader
 from .models import Challenge
-from .normalize import kind_label, type_short
+from .normalize import kind_label, type_display, type_short
 from .preview import Tile, compose_task_image, make_contact_sheet
 from .storage import (
     BaseStorage,
@@ -76,7 +76,9 @@ class Notifier:
         tiles: list[Tile] = []
         try:
             async with MediaDownloader(self.settings) as downloader:
-                downloaded = await downloader.download_challenge(challenge, temp_dir)
+                downloaded = await downloader.download_challenge(
+                    challenge, temp_dir, include_examples=False
+                )
             for i, entry in enumerate(downloaded.tasks[:2]):
                 image = None
                 bg_file = entry.get("bg_file", "")
@@ -105,8 +107,9 @@ class Notifier:
 
         header = [
             challenge.question,
-            f"{type_short(challenge.request_type, challenge.is_video)}  •  captured from {challenge.sitekey}",
-            f"{challenge.target_label or challenge.host}  •  first seen {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
+            f"{type_display(challenge.request_type, challenge.is_video)}  ·  "
+            f"{challenge.target_label or challenge.host}  ·  "
+            f"{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
         ]
         try:
             return await asyncio.to_thread(make_contact_sheet, header, tiles, cols=2, tile_height=330, max_tiles=2)
@@ -122,9 +125,9 @@ class Notifier:
         reviewed = sum(1 for st in states.values() if st is not None)
         state_label = {
             "unreviewed": "Unreviewed",
-            "needs_review": "Needs review (new/unreviewed variants)",
+            "needs_review": "Needs review",
             "solvable": "Model-solvable",
-            "unsolvable": "Non-solvable (collected)",
+            "unsolvable": "Non-solvable",
             "mixed": "Mixed variants",
         }.get(family_review_state(family), family_review_state(family))
         review_txt = f"**{state_label}** · {reviewed}/{len(variants)} variant(s) reviewed"
@@ -136,25 +139,18 @@ class Notifier:
         if is_new_variant and any(state is True for state in other_states):
             policy = (
                 "⚠️ Earlier variants were marked solvable, but this new structural variant is "
-                "**not covered** — it stays collectable until you mark it **Solvable** or review it "
-                "with `/setup`."
+                "**not covered** — eligible until marked **Solvable** or reviewed via `/setup`."
             )
         elif is_new_variant and other_states and all(state is False for state in other_states):
-            policy = (
-                "Earlier variants were marked non-solvable; this new variant is unreviewed and "
-                "can be collected."
-            )
+            policy = "Earlier variants marked non-solvable; this new variant is unreviewed and eligible."
         elif is_new_variant:
-            policy = (
-                "New unreviewed variant → eligible for collection. Nothing is scraped until you "
-                "press **Scrap**."
-            )
+            policy = "New unreviewed variant — eligible for collection (waits for **Scrap**)."
         elif family.get("solvable") is False:
-            policy = "Non-solvable → eligible for collection. Nothing is scraped until you press **Scrap**."
+            policy = "Non-solvable — eligible for collection (waits for **Scrap**)."
         elif family.get("solvable") is True:
-            policy = "Model-solvable → skipped by collection policy (not scraped)."
+            policy = "Model-solvable — skipped by collection policy."
         else:
-            policy = "Unreviewed → eligible for collection. Nothing is scraped until you press **Scrap**."
+            policy = "Unreviewed — eligible for collection (waits for **Scrap**)."
         return review_txt, policy
 
     def _build_embed(
@@ -187,30 +183,38 @@ class Notifier:
         review_txt, policy_txt = self._policy_text(family, variant_key, is_new_variant)
 
         embed = discord.Embed(
-            title="🧬 New variant of a known challenge" if is_new_variant else "🆕 New hCaptcha challenge detected",
-            description=f"**{_clip(question, 400)}**",
+            title=_clip(question, 256),
+            description=_clip(
+                f"{type_display(challenge.request_type, challenge.is_video)} (`{challenge.request_type}`) · "
+                f"Quota: **{quota} tasks** ({'video' if video_q else 'normal'})",
+                2048,
+            ),
             color=COLOR_NEW_VARIANT if is_new_variant else COLOR_NEW_FAMILY,
             timestamp=datetime.now(timezone.utc),
         )
+        embed.set_author(
+            name="🧬 New Variant Detected" if is_new_variant else "🆕 New Challenge Family"
+        )
         embed.add_field(
-            name="Type",
-            value=_clip(type_short(challenge.request_type, challenge.is_video), 256),
+            name="Source",
+            value=_clip(
+                f"**{challenge.target_label or challenge.host}** · `{challenge.host}`\n`{challenge.sitekey}`",
+                1024,
+            ),
             inline=True,
         )
         embed.add_field(
-            name="Captured from",
-            value=_clip(f"`{challenge.sitekey}`\n{challenge.target_label or challenge.host} · {challenge.host}", 1024),
-            inline=True,
-        )
-        embed.add_field(
-            name="First seen",
-            value=f"<t:{int(first_seen)}:F>\nSeen {int(family.get('seen_count') or 1)}×",
+            name="Sightings & Review",
+            value=_clip(
+                f"First seen <t:{int(first_seen)}:R> · **{int(family.get('seen_count') or 1)}×** seen\n{review_txt}",
+                1024,
+            ),
             inline=True,
         )
         if variant_key:
             n_variants = len(variants)
             embed.add_field(
-                name="Variant",
+                name="Structural Variant",
                 value=_clip(
                     f"`{variant_key}` — {variant_desc or 'structural signature'}\n"
                     f"{n_variants} known variant(s) for this question",
@@ -218,31 +222,18 @@ class Notifier:
                 ),
                 inline=False,
             )
-        embed.add_field(name="Review", value=_clip(review_txt, 1024), inline=False)
         embed.add_field(
-            name="Collection policy",
-            value=_clip(f"{policy_txt}\nDefault quota: **{quota} tasks** ({'video' if video_q else 'normal'} question)", 1024),
-            inline=False,
-        )
-        embed.add_field(
-            name="Actions",
+            name="Policy & Actions",
             value=_clip(
-                "✅ **Solvable** — mark this variant model-solvable; it will **not** be scraped.\n"
-                f"📥 **Scrap** — collect this question now: **{quota} tasks** "
-                f"({'video' if video_q else 'normal'} question); solvable variants are skipped, "
-                "one question per ZIP set.",
+                f"{policy_txt}\n"
+                f"✅ **Solvable** marks variant solved (no scrape) · "
+                f"📥 **Scrap** collects **{quota} tasks** now",
                 1024,
             ),
             inline=False,
         )
         embed.set_image(url=f"attachment://{preview_filename}")
-        embed.set_footer(
-            text=_clip(
-                f"family {family.get('id') or '?'} · template {str(family.get('fingerprint') or '')[:8] or '?'} · "
-                "buttons work after restarts",
-                2048,
-            )
-        )
+        embed.set_footer(text=_clip(f"Family {family.get('id') or '?'} · Persistent controls", 2048))
         return embed, variant_key
 
     async def notify_new(

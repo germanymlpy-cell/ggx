@@ -32,13 +32,14 @@ from .collector import (
     JobProgress,
     cleanup_stale_temp,
     counts_line,
+    progress_bar,
     quota_for_question,
 )
 from .config import Settings, TargetSpec, public_config_summary
 from .hcaptcha import HCaptchaClient
 from .hsw_worker import HswWorker
 from .imghash import compress_reference
-from .normalize import kind_label, type_short
+from .normalize import kind_label, type_display, type_short
 from .notifier import Notifier
 from .review import ReviewSample, decision_label, scrape_review_samples
 from .storage import (
@@ -53,6 +54,7 @@ from .tracker import Tracker
 from .views import (
     AlertActionsView,
     CollectDynamicButton,
+    FastReviewView,
     ModelSolveDynamicButton,
     SetupReviewView,
 )
@@ -131,11 +133,122 @@ def progress_text(p: JobProgress) -> str:
     return f"Status: {p.phase} {p.message}"
 
 
+def _notice_embed(title: str, description: str = "", *, color: int = 0x0EA5E9) -> discord.Embed:
+    return discord.Embed(
+        title=_clip(title, 256),
+        description=_clip(description, 4096) if description else None,
+        color=color,
+    )
+
+
+def collection_progress_embed(
+    p: JobProgress,
+    request: CollectRequest | None = None,
+    *,
+    queue_pos: tuple[int, int] | None = None,
+    parts_count: int | None = None,
+    messages_count: int | None = None,
+) -> discord.Embed:
+    """Rich live embed for collection progress, packing, uploading, cancellation and failure."""
+    elapsed = int(p.elapsed or max(0.0, time.time() - p.started_at))
+    m, s = divmod(elapsed, 60)
+    total = max(1, int(p.total or 0))
+    accepted = int(p.accepted or 0)
+    pct = int(round(100.0 * accepted / total))
+    q_prefix = f"Question {queue_pos[0]}/{queue_pos[1]} · " if queue_pos else ""
+    question = _clip(p.question or (request.question if request else None) or "Question collection", 256)
+    origin = request.origin if request else "job"
+
+    if p.phase == "cancelled":
+        embed = discord.Embed(
+            title=question,
+            description=f"`{progress_bar(accepted, total)}` **{pct}%** · **{accepted}/{total} tasks** · `{m}:{s:02d}`\n"
+                        "Collection stopped by user. Temporary media and archives deleted.",
+            color=0xF59E0B,
+            timestamp=datetime.now(timezone.utc),
+        )
+        embed.set_author(name=f"🛑 {q_prefix}Collection Cancelled")
+        embed.set_footer(text=f"Job {p.job_id} · {origin}")
+        return embed
+
+    if p.phase == "failed":
+        embed = discord.Embed(
+            title=question,
+            description=_clip(f"Collection stopped due to an error.\n```{_clip(p.message, 800)}```", 2048),
+            color=0xEF4444,
+            timestamp=datetime.now(timezone.utc),
+        )
+        embed.set_author(name=f"❌ {q_prefix}Collection Failed")
+        embed.set_footer(text=f"Job {p.job_id} · {origin} · Temp files cleaned")
+        return embed
+
+    if p.phase == "uploading":
+        author = f"📤 {q_prefix}Uploading Archives"
+        status_line = (
+            f"Sending **{accepted}** task(s) in **{parts_count or p.parts}** ZIP part(s) "
+            f"({messages_count or 1} message(s))…"
+        )
+    elif p.phase == "ready":
+        author = f"📦 {q_prefix}Archives Ready"
+        status_line = f"Packed **{accepted}** task(s) into **{p.parts}** ZIP part(s) ({p.zip_bytes / 1_048_576:.1f} MB)"
+    elif p.phase == "packing":
+        author = f"📦 {q_prefix}Packing Archives"
+        status_line = f"Building ZIP parts and preview for **{accepted}** task(s)…"
+    else:
+        author = f"⏳ {q_prefix}Collecting Dataset"
+        status_line = counts_line(p.counts) if accepted else "Sampling targets for matching challenges…"
+
+    embed = discord.Embed(
+        title=question,
+        description=_clip(
+            f"`{progress_bar(accepted, total)}` **{pct}%** · **{accepted}/{total} tasks** · `{m}:{s:02d}`\n"
+            f"{status_line}",
+            2048,
+        ),
+        color=0x0EA5E9,
+        timestamp=datetime.now(timezone.utc),
+    )
+    embed.set_author(name=author)
+    embed.add_field(
+        name="Attempts & Target",
+        value=_clip(
+            f"Attempts: **{p.attempts:,} / {p.max_attempts:,}**\n"
+            f"Target: {p.current_target or 'Rotating targets…'}",
+            1024,
+        ),
+        inline=True,
+    )
+    cfg_lines = [f"Policy: `{p.policy}` · Workers: **{p.workers}**"]
+    if p.reference_used:
+        cfg_lines.append(f"Ref match: **{p.reference_matches}** / {p.reference_checked} checked")
+    embed.add_field(name="Configuration", value=_clip("\n".join(cfg_lines), 1024), inline=True)
+
+    filters = []
+    if p.skipped_policy:
+        filters.append(f"Solvable skipped: **{p.skipped_policy}**")
+    if p.skipped_question:
+        filters.append(f"Other question: **{p.skipped_question}**")
+    if p.ignored_type:
+        filters.append(f"Ignored type: **{p.ignored_type}**")
+    if p.autopass:
+        filters.append(f"Autopass: **{p.autopass}**")
+    if p.rate_limited:
+        filters.append(f"429s: **{p.rate_limited}**")
+    if p.errors:
+        filters.append(f"Errors: **{p.errors}**")
+    if filters:
+        embed.add_field(name="Filters & Network", value=_clip(" · ".join(filters), 1024), inline=False)
+
+    embed.set_footer(text=f"Job {p.job_id} · {origin} · Temp files cleaned after upload")
+    return embed
+
+
 @dataclass
 class JobHandle:
     request: CollectRequest
     channel_id: int
     progress_message: Any = None
+    queue_pos: tuple[int, int] | None = None
     task: asyncio.Task | None = None
     started_at: float = field(default_factory=time.time)
     finished_at: float | None = None
@@ -162,36 +275,43 @@ class JobHandle:
 
 
 def collection_summary_embed(handle: JobHandle, artifacts: BatchArtifacts) -> discord.Embed:
-    """Final status embed that replaces the plain-text progress message."""
+    """Final status embed that replaces the live progress embed."""
     req = handle.request
     total = req.effective_total()
     n = len(artifacts.tasks)
+    pct = int(round(100.0 * n / max(1, total)))
     counts_txt = counts_line(artifacts.progress.get("counts") or {}) if n else "no tasks"
     zip_mb = sum(p.size_bytes for p in artifacts.parts) / (1024 * 1024)
     partial = n < total
+    q_prefix = f"Question {handle.queue_pos[0]}/{handle.queue_pos[1]} · " if handle.queue_pos else ""
     embed = discord.Embed(
-        title="⚠️ Question collected — stopped early" if partial else "✅ Question collected",
-        description=f"**{_clip(req.question, 350)}**",
+        title=_clip(req.question, 256),
+        description=_clip(
+            f"`{progress_bar(n, total)}` **{pct}%** · **{n}/{total} tasks**\n{counts_txt}",
+            2048,
+        ),
         color=0xF59E0B if partial else 0x22C55E,
         timestamp=datetime.now(timezone.utc),
     )
-    embed.add_field(name="Tasks", value=_clip(f"{n}/{total}\n{counts_txt}", 1024), inline=True)
+    embed.set_author(name=f"⚠️ {q_prefix}Stopped Early" if partial else f"✅ {q_prefix}Question Collected")
     embed.add_field(
-        name="Archives",
-        value=_clip(f"{len(artifacts.parts)} ZIP part(s) · {zip_mb:.1f} MB\n{len(artifacts.messages)} message(s)", 1024),
-        inline=True,
-    )
-    embed.add_field(
-        name="Run",
+        name="Archives Delivered",
         value=_clip(
-            f"{artifacts.progress.get('attempts', 0)} attempts · {artifacts.progress.get('elapsed', 0)}s\n"
-            f"job `{artifacts.job_id}`",
+            f"**{len(artifacts.parts)}** ZIP part(s) · **{zip_mb:.1f} MB**\n{len(artifacts.messages)} message(s) posted",
             1024,
         ),
         inline=True,
     )
-    embed.add_field(name="Cleanup", value="Temp media, ZIP parts and preview deleted.", inline=False)
-    embed.set_footer(text="one question per ZIP set · result with preview and ZIPs posted below")
+    embed.add_field(
+        name="Run Stats",
+        value=_clip(
+            f"**{artifacts.progress.get('attempts', 0):,}** attempts · **{artifacts.progress.get('elapsed', 0)}s**\n"
+            f"Cleanup: Temp files deleted",
+            1024,
+        ),
+        inline=True,
+    )
+    embed.set_footer(text=f"Job {artifacts.job_id} · Preview & ZIP parts posted below")
     return embed
 
 
@@ -207,10 +327,27 @@ class SetupSession:
     created_at: float = field(default_factory=time.time)
 
 
+@dataclass
+class FastReviewSession:
+    id: str
+    user_id: str
+    channel_id: str
+    target_count: int
+    samples: list[ReviewSample] = field(default_factory=list)
+    decisions: list[tuple[ReviewSample, bool]] = field(default_factory=list)
+    index: int = 0
+    scrape_done: bool = False
+    scrape_summary: str = ""
+    scrape_error: str | None = None
+    wake: asyncio.Event = field(default_factory=asyncio.Event)
+    producer_task: asyncio.Task | None = None
+    created_at: float = field(default_factory=time.time)
+
+
 class HCTrackerBot(commands.Bot):
     def __init__(self, settings: Settings) -> None:
         intents = discord.Intents.default()
-        super().__init__(command_prefix="!", intents=intents, help_command=None)
+        super().__init__(command_prefix=commands.when_mentioned, intents=intents, help_command=None)
         self.settings = settings
         self.started_at = time.time()
         self.ready_at: float | None = None
@@ -223,6 +360,7 @@ class HCTrackerBot(commands.Bot):
         self.tracker_stop = asyncio.Event()
         self.active_jobs: dict[int, JobHandle] = {}
         self.setup_sessions: dict[str, SetupSession] = {}
+        self.review_sessions: dict[str, FastReviewSession] = {}
         self._queue_tasks: set[asyncio.Task] = set()
         self._bg_started = False
         self._closing = False
@@ -261,7 +399,7 @@ class HCTrackerBot(commands.Bot):
         log.info("registered persistent alert buttons (Solvable, Scrap)")
 
         for cmd in (
-            collect_cmd, scrap_cmd, setup_cmd, status_cmd, newest_cmd, targets_cmd,
+            collect_cmd, scrap_cmd, setup_cmd, review_cmd, status_cmd, newest_cmd, targets_cmd,
             subscribe_cmd, unsub_cmd, cancel_cmd,
         ):
             self.tree.add_command(cmd)
@@ -471,17 +609,28 @@ class HCTrackerBot(commands.Bot):
                 video_cap=video_cap,
                 parallel_workers=self.settings.collect_workers,
             )
-            kind = "video question" if item.is_video else "normal question"
             try:
+                init_p = JobProgress(
+                    job_id=req.job_id,
+                    phase="starting",
+                    total=item.total,
+                    max_attempts=int(req.max_attempts or self.settings.collect_max_attempts),
+                    question=item.question,
+                    workers=req.parallel_workers,
+                )
                 msg = await channel.send(
-                    f"⏳ **Question {idx}/{total_items}** — **{_clip(item.question, 160)}**\n"
-                    f"Collecting **{item.total} tasks** ({kind}) · each question gets its own ZIP set…"
+                    embed=collection_progress_embed(init_p, req, queue_pos=(idx, total_items))
                 )
             except Exception as exc:
                 log.warning("queue: could not post progress message for %r: %s", item.question[:60], exc)
                 results.append({"question": item.question, "status": "failed", "tasks": 0, "total": item.total})
                 continue
-            handle = JobHandle(request=req, channel_id=channel.id, progress_message=msg)
+            handle = JobHandle(
+                request=req,
+                channel_id=channel.id,
+                progress_message=msg,
+                queue_pos=(idx, total_items),
+            )
             self.active_jobs[channel.id] = handle
             handle.task = asyncio.create_task(
                 self._run_job(handle, channel, msg), name=f"{origin}-collect-{req.job_id}"
@@ -541,18 +690,36 @@ class HCTrackerBot(commands.Bot):
             done = sum(1 for r in results if r.get("status") == "done")
             cancelled = sum(1 for r in results if r.get("status") == "cancelled")
             failed = sum(1 for r in results if r.get("status") not in ("done", "cancelled"))
-            lines = [
-                f"✅ **Question queue finished** — {done} delivered · {failed} failed · {cancelled} cancelled "
-                f"(of {len(items)} question(s))"
-            ]
-            for r in results:
+            rows = []
+            for r in results[:15]:
                 mark = {"done": "✅", "cancelled": "🛑"}.get(r.get("status"), "❌")
-                lines.append(
-                    f"{mark} {_clip(r.get('question'), 110)} — {r.get('tasks', 0)}/{r.get('total', 0)} task(s)"
+                rows.append(
+                    f"{mark} **{_clip(r.get('question'), 100)}** — `{r.get('tasks', 0)}/{r.get('total', 0)}`"
                 )
-            await self._safe_edit(overview_message, "\n".join(lines))
+            if len(results) > 15:
+                rows.append(f"… +{len(results) - 15} more")
+            summary = discord.Embed(
+                title=f"Question Queue Finished ({len(items)} total)",
+                description=_clip("\n".join(rows) if rows else "No questions processed.", 4096),
+                color=0x22C55E if not failed and not cancelled else 0xF59E0B,
+                timestamp=datetime.now(timezone.utc),
+            )
+            summary.set_author(name="📋 Batch Queue Summary")
+            summary.add_field(
+                name="Outcome",
+                value=f"✅ Delivered: **{done}** · ❌ Failed: **{failed}** · 🛑 Cancelled: **{cancelled}**",
+                inline=False,
+            )
+            await self._safe_edit(overview_message, embed=summary)
         except asyncio.CancelledError:
-            await self._safe_edit(overview_message, "🛑 Question queue cancelled; temp files deleted.")
+            await self._safe_edit(
+                overview_message,
+                embed=_notice_embed(
+                    "🛑 Question Queue Cancelled",
+                    "Remaining queued collections stopped and temp files deleted.",
+                    color=0xF59E0B,
+                ),
+            )
 
     # ── notifier / views ─────────────────────────────────────────────────
     async def _on_new_challenge(self, family: dict[str, Any], challenge: Any, result: Any = None) -> int:
@@ -625,28 +792,38 @@ class HCTrackerBot(commands.Bot):
             log.warning("could not acknowledge interaction: %s", exc)
             return False
 
-    async def _ephemeral(self, interaction: discord.Interaction, text: str) -> None:
-        """Send an ephemeral message whether or not the interaction was acknowledged."""
-        msg = _clip(text, 1900)
+    async def _ephemeral(
+        self,
+        interaction: discord.Interaction,
+        text: str,
+        *,
+        title: str | None = None,
+        color: int = 0x0EA5E9,
+    ) -> None:
+        """Send an ephemeral embed whether or not the interaction was acknowledged."""
+        embed = _notice_embed(title or "Notice", text, color=color)
         try:
             if interaction.response.is_done():
-                await interaction.followup.send(msg, ephemeral=True)
+                await interaction.followup.send(embed=embed, ephemeral=True)
             else:
-                await interaction.response.send_message(msg, ephemeral=True)
+                await interaction.response.send_message(embed=embed, ephemeral=True)
         except Exception:
             log.debug("ephemeral reply failed", exc_info=True)
 
     async def _fail_thinking(self, interaction: discord.Interaction, text: str) -> None:
-        """Ephemeral error after a 'thinking…' defer; removes the placeholder first."""
+        """Ephemeral error embed after a 'thinking…' defer; removes the placeholder first."""
         if not interaction.response.is_done():
-            await self._ephemeral(interaction, text)
+            await self._ephemeral(interaction, text, title="Action Failed", color=0xEF4444)
             return
         try:
             await interaction.delete_original_response()
         except Exception:
             pass
         try:
-            await interaction.followup.send(_clip(text, 1900), ephemeral=True)
+            await interaction.followup.send(
+                embed=_notice_embed("Action Failed", text, color=0xEF4444),
+                ephemeral=True,
+            )
         except Exception:
             log.debug("ephemeral followup failed", exc_info=True)
 
@@ -661,10 +838,10 @@ class HCTrackerBot(commands.Bot):
 
     async def _deny(self, interaction: discord.Interaction) -> None:
         msg = (
-            "You are not authorized to use this bot. "
-            "Set DISCORD_OWNER_ID to your Discord user ID (or, if unset, you need Manage Server permission)."
+            "You are not authorized to use this bot.\n"
+            "Set `DISCORD_OWNER_ID` to your Discord user ID (or, if unset, grant Manage Server permission)."
         )
-        await self._ephemeral(interaction, msg)
+        await self._ephemeral(interaction, msg, title="⛔ Unauthorized", color=0xEF4444)
 
     async def start_interaction_job(self, interaction: discord.Interaction, request: CollectRequest) -> JobHandle | None:
         channel = interaction.channel
@@ -720,17 +897,40 @@ class HCTrackerBot(commands.Bot):
             now = loop.time()
             if last_edit == 0.0 or now - last_edit >= 6.0 or p.phase not in ("starting", "collecting"):
                 last_edit = now
-                await self._safe_edit(progress_msg, progress_text(p))
+                await self._safe_edit(
+                    progress_msg,
+                    embed=collection_progress_embed(p, handle.request, queue_pos=handle.queue_pos),
+                )
 
         try:
             handle.status = "collecting"
             artifacts = await self.collector.collect(handle.request, progress_cb=on_progress)
             handle.progress = artifacts.progress
             handle.status = "uploading"
+            up_progress = JobProgress(
+                job_id=handle.request.job_id,
+                phase="uploading",
+                total=handle.request.effective_total(),
+                accepted=len(artifacts.tasks),
+                counts=artifacts.progress.get("counts") or {},
+                attempts=int(artifacts.progress.get("attempts") or 0),
+                max_attempts=int(artifacts.progress.get("max_attempts") or 0),
+                policy=str(artifacts.progress.get("policy") or "skip_solvable"),
+                workers=int(artifacts.progress.get("workers") or 1),
+                question=handle.request.question,
+                started_at=handle.started_at,
+                elapsed=round(time.time() - handle.started_at, 1),
+                parts=len(artifacts.parts),
+            )
             await self._safe_edit(
                 progress_msg,
-                f"📤 Uploading {len(artifacts.tasks)} task(s) in {len(artifacts.parts)} ZIP part(s) "
-                f"({len(artifacts.messages)} message(s))…",
+                embed=collection_progress_embed(
+                    up_progress,
+                    handle.request,
+                    queue_pos=handle.queue_pos,
+                    parts_count=len(artifacts.parts),
+                    messages_count=len(artifacts.messages),
+                ),
             )
             try:
                 await self.collector.deliver(artifacts, channel)
@@ -767,14 +967,37 @@ class HCTrackerBot(commands.Bot):
                 )
             except Exception:
                 pass
-            await self._safe_edit(progress_msg, "🛑 Collection cancelled; temp files deleted.")
+            cancel_p = JobProgress(
+                job_id=handle.request.job_id,
+                phase="cancelled",
+                total=handle.request.effective_total(),
+                accepted=int(handle.progress.get("accepted") or 0),
+                question=handle.request.question,
+                started_at=handle.started_at,
+            )
+            await self._safe_edit(
+                progress_msg,
+                embed=collection_progress_embed(cancel_p, handle.request, queue_pos=handle.queue_pos),
+            )
             raise
         except Exception as exc:
             handle.status = "failed"
             log.exception("collection job %s failed", handle.request.job_id)
             if artifacts is not None:
                 artifacts.cleanup()
-            await self._safe_edit(progress_msg, f"❌ Collection failed: {type(exc).__name__}: {_clip(exc, 400)}")
+            fail_p = JobProgress(
+                job_id=handle.request.job_id,
+                phase="failed",
+                total=handle.request.effective_total(),
+                accepted=int(handle.progress.get("accepted") or 0),
+                question=handle.request.question,
+                started_at=handle.started_at,
+                message=f"{type(exc).__name__}: {exc}",
+            )
+            await self._safe_edit(
+                progress_msg,
+                embed=collection_progress_embed(fail_p, handle.request, queue_pos=handle.queue_pos),
+            )
         finally:
             handle.finished_at = time.time()
             if self.active_jobs.get(handle.channel_id) is handle:
@@ -887,36 +1110,42 @@ class HCTrackerBot(commands.Bot):
             )
 
     # ── /setup review flow ───────────────────────────────────────────────
-    def _setup_summary_text(self, session: SetupSession) -> str:
-        lines = ["✅ **Review session complete** — decisions saved to the database."]
+    def _setup_summary_embed(self, session: SetupSession) -> discord.Embed:
+        lines = []
         for i, (sample, dec) in enumerate(zip(session.samples, session.decisions), 1):
             lines.append(
-                f"{i}. {decision_label(dec)}\n   {_clip(sample.question, 90)} · `{sample.variant_key}` · {sample.variant_descriptor}"
+                f"{i}. {decision_label(dec)}\n   **{_clip(sample.question, 90)}** · `{sample.variant_key}`"
             )
-        lines.append("")
-        lines.append(
-            f"Policy `{self.settings.solvable_policy}`: variants marked “solvable” are skipped by policy-bound jobs; "
-            "the **Scrap** button, `/collect` and `/scrap` collect them only with `force:true`."
+        embed = discord.Embed(
+            title="Review Session Complete",
+            description=_clip("\n".join(lines) if lines else "No cards reviewed.", 4096),
+            color=0x22C55E,
+            timestamp=datetime.now(timezone.utc),
         )
-        lines.append(
-            "Variants marked “cannot solve” and all unreviewed / new variants keep being collected. "
-            "New structural variants of a solved question are never auto-skipped — run `/setup` again to review them."
+        embed.set_author(name="🧪 Solvability Review Summary")
+        embed.add_field(
+            name=f"Policy (`{self.settings.solvable_policy}`)",
+            value=(
+                "Variants marked **solvable** are skipped by default (`force:true` overrides).\n"
+                "Variants marked **cannot solve** and unreviewed / new structural variants remain collectable."
+            ),
+            inline=False,
         )
-        lines.append(f"_scrape:_ {session.scrape_summary}")
-        return _clip("\n".join(lines), 1950)
+        embed.set_footer(text=_clip(session.scrape_summary, 2048))
+        return embed
 
     async def _send_setup_card(self, session: SetupSession, send: Any) -> None:
         if session.index >= len(session.samples):
-            text = self._setup_summary_text(session)
+            summary_embed = self._setup_summary_embed(session)
             self.setup_sessions.pop(session.id, None)
-            await send(content=text, ephemeral=True)
+            await send(embed=summary_embed, ephemeral=True)
             return
         sample = session.samples[session.index]
-        file = discord.File(
-            io.BytesIO(sample.preview), filename=f"setup_{session.index + 1}_{sample.variant_key}.jpg"
-        )
+        filename = f"setup_{session.index + 1}_{sample.variant_key}.jpg"
+        file = discord.File(io.BytesIO(sample.preview), filename=filename)
+        embed = sample.card_embed(session.index, len(session.samples), attachment_name=filename)
         await send(
-            content=sample.card_content(session.index, len(session.samples)),
+            embed=embed,
             file=file,
             view=SetupReviewView(self, session.id, session.index),
             ephemeral=True,
@@ -929,16 +1158,19 @@ class HCTrackerBot(commands.Bot):
             await self._deny(interaction)
             return
         if self.storage is None:
-            await interaction.response.send_message("Storage is still starting; try again shortly.", ephemeral=True)
+            await self._ephemeral(interaction, "Storage is still starting; try again shortly.", title="Please Wait")
             return
         session = self.setup_sessions.get(session_id)
         if session is None:
-            await interaction.response.send_message(
-                "This review session expired. Run `/setup` again to get fresh cards.", ephemeral=True
+            await self._ephemeral(
+                interaction,
+                "This review session expired. Run `/setup` again to get fresh cards.",
+                title="Session Expired",
+                color=0xF59E0B,
             )
             return
         if index != session.index or index >= len(session.samples):
-            await interaction.response.send_message("This review card was already answered.", ephemeral=True)
+            await self._ephemeral(interaction, "This review card was already answered.", title="Already Answered")
             return
         sample = session.samples[index]
         if decision is not None:
@@ -948,13 +1180,19 @@ class HCTrackerBot(commands.Bot):
                 )
             except Exception as exc:
                 log.exception("saving setup decision failed: %s", exc)
-                await interaction.response.send_message(
-                    f"Could not save the decision: {type(exc).__name__}: {_clip(exc, 200)}", ephemeral=True
+                await self._ephemeral(
+                    interaction,
+                    f"Could not save the decision: {type(exc).__name__}: {_clip(exc, 200)}",
+                    title="Save Failed",
+                    color=0xEF4444,
                 )
                 return
             if family is None:
-                await interaction.response.send_message(
-                    "That challenge family is no longer in the database.", ephemeral=True
+                await self._ephemeral(
+                    interaction,
+                    "That challenge family is no longer in the database.",
+                    title="Not Found",
+                    color=0xEF4444,
                 )
                 return
             sample.variant_solvable = decision
@@ -965,11 +1203,20 @@ class HCTrackerBot(commands.Bot):
         # Advance before awaiting anything so a double-click on the same card cannot
         # record a second decision while the edit is in flight.
         session.index += 1
-        saved_line = f"\n\n**Saved:** {decision_label(decision)} — <@{interaction.user.id}>"
-        content = _clip(sample.card_content(index, len(session.samples)) + saved_line, 1950)
+        filename = f"setup_{index + 1}_{sample.variant_key}.jpg"
+        saved_color = 0x22C55E if decision is True else (0xEF4444 if decision is False else 0x64748B)
+        updated_embed = sample.card_embed(
+            index,
+            len(session.samples),
+            attachment_name=filename,
+            saved_text=f"{decision_label(decision)} — <@{interaction.user.id}>",
+            color=saved_color,
+        )
         try:
             await interaction.response.edit_message(
-                content=content, view=SetupReviewView(self, session.id, index, disabled=True)
+                content=None,
+                embed=updated_embed,
+                view=SetupReviewView(self, session.id, index, disabled=True),
             )
         except Exception as exc:
             log.debug("setup card edit failed: %s", exc)
@@ -983,16 +1230,255 @@ class HCTrackerBot(commands.Bot):
         except Exception:
             log.exception("sending next setup review card failed")
 
+    # ── /review fast-register flow ───────────────────────────────────────
+    def _fast_review_summary_embed(self, session: FastReviewSession) -> discord.Embed:
+        solvable_n = sum(1 for _, dec in session.decisions if dec is True)
+        scrap_n = sum(1 for _, dec in session.decisions if dec is False)
+        lines = []
+        for i, (sample, dec) in enumerate(session.decisions[:20], 1):
+            badge = "✅ Solvable" if dec else "📥 Scrap"
+            lines.append(f"`{i}.` {badge} · **{_clip(sample.question, 95)}** (`{sample.variant_key}`)")
+        if len(session.decisions) > 20:
+            lines.append(f"… +{len(session.decisions) - 20} more")
+        embed = discord.Embed(
+            title=f"Fast Review Complete ({len(session.decisions)} Registered)",
+            description=_clip("\n".join(lines) if lines else "No decisions recorded.", 4096),
+            color=0x22C55E,
+            timestamp=datetime.now(timezone.utc),
+        )
+        embed.set_author(name="⚡ Fast Review Summary")
+        embed.add_field(
+            name="Saved to Database",
+            value=(
+                f"✅ **Solvable:** {solvable_n} (skipped under `{self.settings.solvable_policy}`)\n"
+                f"📥 **Scrap:** {scrap_n} (marked collectable)"
+            ),
+            inline=False,
+        )
+        if session.scrape_summary:
+            embed.set_footer(text=_clip(session.scrape_summary, 2048))
+        return embed
+
+    async def start_fast_review(
+        self,
+        interaction: discord.Interaction,
+        *,
+        samples: int,
+        question: str | None = None,
+        sitekey: str | None = None,
+        include_reviewed: bool = False,
+    ) -> None:
+        if self.client is None or self.storage is None:
+            await self._ephemeral(interaction, "Bot is still starting; try again shortly.", title="Please Wait")
+            return
+        now = time.time()
+        for sid in [sid for sid, sess in self.review_sessions.items() if now - sess.created_at > 3600]:
+            old = self.review_sessions.pop(sid, None)
+            if old and old.producer_task and not old.producer_task.done():
+                old.producer_task.cancel()
+
+        session = FastReviewSession(
+            id=uuid.uuid4().hex[:8],
+            user_id=str(interaction.user.id),
+            channel_id=str(interaction.channel_id or ""),
+            target_count=max(1, min(int(samples), 25)),
+        )
+        self.review_sessions[session.id] = session
+
+        async def _on_sample(sample: ReviewSample) -> None:
+            session.samples.append(sample)
+            session.wake.set()
+
+        async def _produce() -> None:
+            try:
+                res = await scrape_review_samples(
+                    self.settings,
+                    self.client,  # type: ignore[arg-type]
+                    self.storage,  # type: ignore[arg-type]
+                    self.hsw,
+                    samples=session.target_count,
+                    question=question,
+                    sitekey=sitekey,
+                    include_reviewed=include_reviewed,
+                    on_sample=_on_sample,
+                )
+                session.scrape_summary = res.summary_text()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.exception("fast review sampling failed")
+                session.scrape_error = f"{type(exc).__name__}: {exc}"
+            finally:
+                session.scrape_done = True
+                session.wake.set()
+
+        session.producer_task = asyncio.create_task(_produce(), name=f"fast-review-{session.id}")
+        self._track_queue_task(session.producer_task)
+
+        # Wait only until the first card arrives (or scraping terminates).
+        while not session.samples and not session.scrape_done:
+            session.wake.clear()
+            if session.samples or session.scrape_done:
+                break
+            await session.wake.wait()
+
+        if not session.samples:
+            self.review_sessions.pop(session.id, None)
+            if session.scrape_error:
+                await interaction.followup.send(
+                    embed=_notice_embed(
+                        "❌ Fast Review Failed",
+                        f"```{_clip(session.scrape_error, 350)}```",
+                        color=0xEF4444,
+                    ),
+                    ephemeral=True,
+                )
+            else:
+                await interaction.followup.send(
+                    embed=_notice_embed(
+                        "No Review Cards Available",
+                        "No unreviewed challenges matched (or all sampled variants already have decisions).\n\n"
+                        + (f"`{session.scrape_summary}`\n\n" if session.scrape_summary else "")
+                        + "Try `include_reviewed:true`, another `sitekey`, or check `/targets`.",
+                        color=0xF59E0B,
+                    ),
+                    ephemeral=True,
+                )
+            return
+
+        first = session.samples[0]
+        filename = f"review_1_{first.variant_key}.jpg"
+        file = discord.File(io.BytesIO(first.preview), filename=filename)
+        total_hint = session.target_count if not session.scrape_done else len(session.samples)
+        embed = first.review_embed(
+            0,
+            total_hint,
+            solvable_count=0,
+            scrap_count=0,
+            attachment_name=filename,
+            still_loading=not session.scrape_done,
+        )
+        await interaction.followup.send(
+            embed=embed,
+            file=file,
+            view=FastReviewView(self, session.id, 0),
+            ephemeral=True,
+        )
+
+    async def handle_fast_review_decision(
+        self, interaction: discord.Interaction, session_id: str, index: int, solvable: bool
+    ) -> None:
+        if not self._is_action_authorized(interaction):
+            await self._deny(interaction)
+            return
+        if self.storage is None:
+            await self._ephemeral(interaction, "Storage is still starting; try again shortly.", title="Please Wait")
+            return
+        session = self.review_sessions.get(session_id)
+        if session is None:
+            await self._ephemeral(
+                interaction,
+                "This fast review session expired. Run `/review` again.",
+                title="Session Expired",
+                color=0xF59E0B,
+            )
+            return
+        if index != session.index or index >= len(session.samples):
+            await self._ephemeral(interaction, "This card was already registered.", title="Already Answered")
+            return
+        if not await self._defer_update(interaction):
+            return
+
+        sample = session.samples[index]
+        try:
+            family = await self.storage.set_variant_solvable(
+                sample.family_id, sample.variant_key, solvable, str(interaction.user.id)
+            )
+        except Exception as exc:
+            log.exception("saving fast review decision failed: %s", exc)
+            await self._ephemeral(
+                interaction,
+                f"Could not save decision: {type(exc).__name__}: {_clip(exc, 200)}",
+                title="Save Failed",
+                color=0xEF4444,
+            )
+            return
+        if family is None:
+            await self._ephemeral(
+                interaction,
+                "That challenge family is no longer in the database.",
+                title="Not Found",
+                color=0xEF4444,
+            )
+            return
+
+        session.decisions.append((sample, solvable))
+        session.index += 1
+
+        if session.index >= len(session.samples) and not session.scrape_done:
+            # Producer is still scraping the next sample: show a brief loading state
+            # and flip automatically as soon as the next sample arrives.
+            wait_embed = _notice_embed(
+                "⏳ Fetching Next Challenge…",
+                f"Saved **{'✅ Solvable' if solvable else '📥 Scrap'}** for `{sample.variant_key}`.\n"
+                "Waiting for next sampled challenge…",
+                color=0x0EA5E9,
+            )
+            try:
+                await interaction.edit_original_response(
+                    content=None,
+                    embed=wait_embed,
+                    attachments=[],
+                    view=FastReviewView(self, session.id, index, disabled=True),
+                )
+            except Exception:
+                pass
+            while session.index >= len(session.samples) and not session.scrape_done:
+                session.wake.clear()
+                if session.index < len(session.samples) or session.scrape_done:
+                    break
+                await session.wake.wait()
+
+        if session.index < len(session.samples):
+            nxt = session.samples[session.index]
+            solvable_n = sum(1 for _, dec in session.decisions if dec is True)
+            scrap_n = sum(1 for _, dec in session.decisions if dec is False)
+            total_hint = session.target_count if not session.scrape_done else len(session.samples)
+            filename = f"review_{session.index + 1}_{nxt.variant_key}.jpg"
+            file = discord.File(io.BytesIO(nxt.preview), filename=filename)
+            nxt_embed = nxt.review_embed(
+                session.index,
+                total_hint,
+                solvable_count=solvable_n,
+                scrap_count=scrap_n,
+                attachment_name=filename,
+                still_loading=not session.scrape_done,
+            )
+            await interaction.edit_original_response(
+                content=None,
+                embed=nxt_embed,
+                attachments=[file],
+                view=FastReviewView(self, session.id, session.index),
+            )
+            return
+
+        self.review_sessions.pop(session.id, None)
+        summary_embed = self._fast_review_summary_embed(session)
+        await interaction.edit_original_response(
+            content=None,
+            embed=summary_embed,
+            attachments=[],
+            view=None,
+        )
+
     async def _on_tree_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
         log.exception("slash command error: %s", error)
-        msg = f"Command failed: {type(error).__name__}: {_clip(error, 300)}"
-        try:
-            if interaction.response.is_done():
-                await interaction.followup.send(msg, ephemeral=True)
-            else:
-                await interaction.response.send_message(msg, ephemeral=True)
-        except Exception:
-            pass
+        await self._ephemeral(
+            interaction,
+            f"```{type(error).__name__}: {_clip(error, 350)}```",
+            title="❌ Command Error",
+            color=0xEF4444,
+        )
 
     # ── status snapshots / embeds ────────────────────────────────────────
     async def get_status_snapshot(self, quick: bool = False) -> dict[str, Any]:
@@ -1053,7 +1539,7 @@ class HCTrackerBot(commands.Bot):
         if not quick:
             if self.storage is not None:
                 try:
-                    snap["storage"] = await self.storage.stats()
+                    snap["storage"] = await asyncio.wait_for(self.storage.stats(), timeout=5.0)
                 except Exception as exc:
                     snap["storage"] = {"error": str(exc)}
             else:
@@ -1061,7 +1547,9 @@ class HCTrackerBot(commands.Bot):
             snap["subscriptions"] = []
             if self.storage is not None:
                 try:
-                    snap["subscriptions"] = await self.storage.list_subscriptions()
+                    snap["subscriptions"] = await asyncio.wait_for(
+                        self.storage.list_subscriptions(), timeout=4.0
+                    )
                 except Exception:
                     pass
         return snap
@@ -1073,108 +1561,121 @@ class HCTrackerBot(commands.Bot):
         st = snap.get("storage", {})
         coll = snap["collector"]
         hsw = snap["hcaptcha"]["hsw"]
+        proxy_stats = snap["hcaptcha"].get("proxy_stats") or {}
         last = tracker.get("last_cycle") or {}
-        last_cycle_txt = "not run yet"
-        if last:
-            last_cycle_txt = (
-                f"attempts {last.get('attempts', 0)} · challenges {last.get('challenges', 0)} · "
-                f"new {last.get('new', 0)} · new variants {last.get('new_variants', 0)} · alerts {last.get('alerts_sent', 0)} · "
-                f"rate-limited {last.get('rate_limited', 0)} · errors {last.get('errors', 0)}"
-            )
+        last_cycle_txt = (
+            f"**{last.get('challenges', 0)}/{last.get('attempts', 0)}** ok · "
+            f"**{last.get('new', 0)}** new · **{last.get('new_variants', 0)}** var · "
+            f"429s **{last.get('rate_limited', 0)}** · err **{last.get('errors', 0)}**"
+            if last
+            else "waiting for first cycle"
+        )
+        t_badge = "🟢 Running" if tracker.get("running") else ("🟡 Stopped" if tracker.get("enabled") else "⚪ Disabled")
         tracker_val = (
-            f"running: **{tracker.get('running')}** · cycles: {tracker.get('cycles', 0)} · "
-            f"every {s.tracker_interval_seconds}s × {s.tracker_samples_per_target} samples/target\n"
-            f"last cycle: {last_cycle_txt} ({_ts(tracker.get('last_cycle_finished'))})\n"
-            f"new families so far: {tracker.get('total_new', 0)} · observations: {tracker.get('total_observations', 0)}"
+            f"{t_badge} · **{tracker.get('cycles', 0)}** cycles ({s.tracker_interval_seconds}s × {s.tracker_samples_per_target})\n"
+            f"Last ({_ts(tracker.get('last_cycle_finished'))}): {last_cycle_txt}\n"
+            f"Totals: **{tracker.get('total_new', 0)}** new · **{tracker.get('total_observations', 0)}** obs"
         )
         if tracker.get("last_error"):
-            tracker_val += f"\nlast error: `{_clip(tracker['last_error'], 250)}`"
+            tracker_val += f"\n⚠️ `{_clip(tracker['last_error'], 140)}`"
 
         storage_val = (
-            f"backend: **{st.get('backend', 'n/a')}** · catalog v{st.get('catalog_version', '?')}\n"
-            f"families total {st.get('families_total', 0)} · new **{st.get('families_new', 0)}** · "
-            f"baseline {st.get('families_baseline', 0)}\n"
-            f"variants {st.get('variants_reviewed', 0)}/{st.get('variants_total', 0)} reviewed · "
-            f"pending families **{st.get('review_pending', 0)}** (unreviewed {st.get('review_unreviewed', 0)}, "
-            f"needs_review {st.get('review_needs_review', 0)})\n"
-            f"model-solvable {st.get('review_solvable', 0)} (skipped) · non-solvable {st.get('review_unsolvable', 0)} · "
-            f"mixed {st.get('review_mixed', 0)} · subscribers {st.get('subscriptions', 0)}"
+            f"Backend: **{st.get('backend', 'n/a')}** · v{st.get('catalog_version', '?')}\n"
+            f"Families: **{st.get('families_new', 0)}** new · {st.get('families_baseline', 0)} base ({st.get('families_total', 0)} total)\n"
+            f"Subscribers: **{st.get('subscriptions', 0)}**"
+        )
+        review_val = (
+            f"Variants: **{st.get('variants_reviewed', 0)}/{st.get('variants_total', 0)}** reviewed\n"
+            f"✅ Solvable: **{st.get('review_solvable', 0)}** · ❌ Collect: **{st.get('review_unsolvable', 0)}**\n"
+            f"🆕 Pending: **{st.get('review_pending', 0)}** · 🔀 Mixed: **{st.get('review_mixed', 0)}**"
         )
 
         active = coll.get("active_jobs") or []
         if active:
-            job_lines = []
-            for j in active:
-                job_lines.append(
-                    f"`{j['job_id']}` {j['status']} {j['accepted']}/{j['total']} "
-                    f"(attempts {j['attempts']}, {_fmt_duration(j['elapsed'])})"
-                )
-            coll_val = "active jobs:\n" + "\n".join(job_lines)
+            job_lines = [
+                f"`{j['job_id']}` {j['accepted']}/{j['total']} ({_fmt_duration(j['elapsed'])})"
+                for j in active[:3]
+            ]
+            coll_val = "Active:\n" + "\n".join(job_lines)
         elif coll.get("last_progress"):
             lp = coll["last_progress"]
-            coll_val = (
-                f"no active job · last job `{lp.get('job_id')}` {lp.get('phase')} "
-                f"{lp.get('accepted', 0)}/{lp.get('total', 0)} · {lp.get('parts', 0)} ZIP part(s)"
-            )
+            coll_val = f"Idle · Last `{lp.get('job_id')}`: {lp.get('accepted', 0)}/{lp.get('total', 0)} ({lp.get('phase')})"
         else:
-            coll_val = "no active job yet"
+            coll_val = "Idle · No collections yet"
         coll_val += (
-            f"\nupload limit {s.discord_upload_limit_mb:g} MB/part · max {s.discord_max_zip_parts} parts · "
-            f"solvable policy **{s.solvable_policy}**\n"
-            f"auto start queue **{s.auto_collect_on_start}** — new/unreviewed questions only, one ZIP set each "
-            f"({s.auto_collect_total} tasks normal / {s.collect_video_default} tasks video)"
+            f"\nPolicy: `{s.solvable_policy}` · Auto start: **{s.auto_collect_on_start}**\n"
+            f"ZIP cap: {s.discord_upload_limit_mb:g} MB × {s.discord_max_zip_parts} parts"
         )
 
+        solves = int(hsw.get("solves") or 0)
+        serr = int(hsw.get("solve_errors") or 0)
+        mem_bits = f" · {hsw['rss_mb']} MB" if hsw.get("rss_mb") is not None else ""
         hsw_val = (
-            f"api version `{snap['hcaptcha'].get('version') or '?'}` · "
-            f"{hsw.get('workers', 1)} thread(s) `{hsw.get('launch_mode') or '?'}` · solves {hsw.get('solves', 0)} · "
-            f"errors {hsw.get('solve_errors', 0)} · restarts {hsw.get('restarts', 0)} · "
-            f"last solve {hsw.get('last_solve_seconds', 0)}s · video frames {hsw.get('video_frames', 0)}"
+            f"Workers: **{hsw.get('workers', 1)}** (`{hsw.get('launch_mode') or '?'}`){mem_bits}\n"
+            f"Solves: **{solves}** · Errors: **{serr}** · Restarts: **{hsw.get('restarts', 0)}**\n"
+            f"Last: {hsw.get('last_solve_seconds', 0)}s · Video frames: {hsw.get('video_frames', 0)}"
         )
         if hsw.get("init_error") or hsw.get("last_error"):
-            hsw_val += f"\nlast error: `{_clip(hsw.get('last_error') or hsw.get('init_error'), 220)}`"
+            hsw_val += f"\n⚠️ `{_clip(hsw.get('last_error') or hsw.get('init_error'), 120)}`"
 
         enabled = sum(1 for t in snap["targets"] if t["enabled"])
-        targets_val = f"{enabled}/{len(snap['targets'])} targets enabled · use `/targets` for details"
-        last_err = f"\nlast target error: `{_clip(tracker.get('last_error'), 300)}`" if tracker.get("last_error") else ""
+        p_tot = int(proxy_stats.get("total") or 0)
+        p_cool = int(proxy_stats.get("cooling_down") or 0)
+        targets_val = (
+            f"Enabled: **{enabled}/{len(snap['targets'])}** (see `/targets`)\n"
+            f"Proxies: **{p_tot}**" + (f" ({p_cool} cooling)" if p_cool else " active")
+        )
 
+        ready_dot = "🟢 Online" if snap["bot"].get("ready") else "🟡 Starting"
         embed = discord.Embed(
-            title="hCaptcha tracker status",
-            description=f"Uptime {_fmt_duration(snap['uptime_seconds'])} · gateway latency "
-            f"{snap['bot'].get('latency_ms')} ms · hCaptcha version `{snap['hcaptcha'].get('version') or '?'}`",
-            color=0x0EA5E9,
+            title=f"hCaptcha Tracker v{snap.get('version')}",
+            description=(
+                f"{ready_dot} · Up **{_fmt_duration(snap['uptime_seconds'])}** · "
+                f"Gateway **{snap['bot'].get('latency_ms')} ms** · "
+                f"API `{str(snap['hcaptcha'].get('version') or '?')[:12]}`"
+            ),
+            color=0x0EA5E9 if snap["bot"].get("ready") else 0xF59E0B,
             timestamp=datetime.now(timezone.utc),
         )
-        embed.add_field(name="Tracker", value=_clip(tracker_val, 1024), inline=False)
-        embed.add_field(name="Storage & families", value=_clip(storage_val, 1024), inline=False)
-        embed.add_field(name="Collector", value=_clip(coll_val, 1024), inline=False)
-        embed.add_field(name="HSW worker", value=_clip(hsw_val, 1024), inline=False)
-        embed.add_field(name="Targets", value=_clip(targets_val + last_err, 1024), inline=False)
+        embed.set_author(name="📊 System Operations Status")
+        embed.add_field(name="Tracker", value=_clip(tracker_val, 1024), inline=True)
+        embed.add_field(name="Storage", value=_clip(storage_val, 1024), inline=True)
+        embed.add_field(name="Review Progress", value=_clip(review_val, 1024), inline=True)
+        embed.add_field(name="Collector", value=_clip(coll_val, 1024), inline=True)
+        embed.add_field(name="HSW Pool", value=_clip(hsw_val, 1024), inline=True)
+        embed.add_field(name="Targets & Proxies", value=_clip(targets_val, 1024), inline=True)
         return embed
 
     async def build_targets_embed(self) -> discord.Embed:
         s = self.settings
         snap = await self.get_status_snapshot(quick=True)
+        enabled_n = sum(1 for t in snap["targets"] if t["enabled"])
         embed = discord.Embed(
-            title="hCaptcha targets",
+            title="Configured hCaptcha Targets",
             description=(
-                f"{sum(1 for t in snap['targets'] if t['enabled'])}/{len(snap['targets'])} enabled · "
-                f"tracker samples {s.tracker_samples_per_target} per target every {s.tracker_interval_seconds}s"
+                f"**{enabled_n}/{len(snap['targets'])}** enabled · "
+                f"Polling {s.tracker_samples_per_target} samples/target every {s.tracker_interval_seconds}s"
             ),
             color=0x0EA5E9,
+            timestamp=datetime.now(timezone.utc),
         )
+        embed.set_author(name="🎯 Target Sitekeys")
         for t in snap["targets"][:20]:
-            status = "enabled" if t["enabled"] else "disabled"
-            cd = f" · cooldown {t['cooldown_remaining']}s" if t.get("cooldown_remaining") else ""
+            cd = float(t.get("cooldown_remaining") or 0)
+            if not t["enabled"]:
+                badge = "🔴 Disabled"
+            elif cd > 0:
+                badge = f"⏳ Cooldown {cd:.0f}s"
+            else:
+                badge = "🟢 Active"
             value = (
-                f"`{t['sitekey']}` · host `{t['host']}` · **{status}**{cd}\n"
-                f"label: {t['label'] or '(none)'} · attempts {t['attempts']} · challenges {t['challenges']} · "
-                f"autopass {t['autopass']} · 429s {t['rate_limited']} · errors {t['errors']}"
+                f"{badge} · `{t['host']}`\n"
+                f"`{t['sitekey']}`\n"
+                f"Attempts **{t['attempts']}** · Challenges **{t['challenges']}** · "
+                f"Autopass **{t['autopass']}** · 429s **{t['rate_limited']}** · Errors **{t['errors']}**"
             )
             if t.get("last_error"):
-                value += f"\nlast error: `{_clip(t['last_error'], 140)}`"
-            if t.get("note"):
-                value += f"\nnote: {_clip(t['note'], 180)}"
+                value += f"\n⚠️ `{_clip(t['last_error'], 120)}`"
             embed.add_field(name=_clip(t["label"] or t["sitekey"], 250), value=_clip(value, 1024), inline=False)
         if len(snap["targets"]) > 20:
             embed.set_footer(text=f"+{len(snap['targets']) - 20} more target(s) configured via TARGETS_JSON")
@@ -1295,19 +1796,22 @@ async def collect_cmd(
             )
             return
         overview = await interaction.original_response()
-        lines = [
-            f"📋 **Queued {len(items)} new/unreviewed question(s)** — each question is collected separately "
-            f"(own ZIP set, own info.json):"
-        ]
+        q_lines = []
         for i, it in enumerate(items[:15], 1):
-            lines.append(
-                f"{i}. {_clip(it.question, 120)} — {it.total} tasks · {'video' if it.is_video else 'normal'} · {it.state}"
-            )
+            q_kind = "Video" if it.is_video else "Normal"
+            q_lines.append(f"`{i}.` **{_clip(it.question, 110)}**\n　{it.total} tasks · {q_kind} · `{it.state}`")
         if len(items) > 15:
-            lines.append(f"… +{len(items) - 15} more")
-        lines.append("Collection runs sequentially; progress for each question appears below.")
+            q_lines.append(f"… +{len(items) - 15} more question(s)")
+        q_embed = discord.Embed(
+            title=f"Queued {len(items)} Question(s)",
+            description=_clip("\n".join(q_lines), 4096),
+            color=0x0EA5E9,
+            timestamp=datetime.now(timezone.utc),
+        )
+        q_embed.set_author(name="📋 Sequential Per-Question Batch")
+        q_embed.set_footer(text="Each question gets its own progress card and ZIP set below")
         try:
-            await interaction.edit_original_response(content=_clip("\n".join(lines), 1950))
+            await interaction.edit_original_response(content=None, embed=q_embed)
         except Exception as exc:
             log.debug("queue overview edit failed: %s", exc)
         task = asyncio.create_task(
@@ -1488,26 +1992,28 @@ async def setup_cmd(
         await bot._deny(interaction)
         return
     if bot.client is None or bot.storage is None:
-        await interaction.response.send_message("Bot is still starting; try again shortly.", ephemeral=True)
+        await bot._ephemeral(interaction, "Bot is still starting; try again shortly.", title="Please Wait")
         return
     want = 6 if samples is None else int(samples)
     if want < 1 or want > 10:
-        await interaction.response.send_message("samples must be between 1 and 10.", ephemeral=True)
+        await bot._ephemeral(interaction, "`samples` must be between 1 and 10.", title="Invalid Parameter", color=0xEF4444)
         return
     q = (question or "").strip() or None
     if q and len(q) > 300:
-        await interaction.response.send_message("question is too long (max 300 chars).", ephemeral=True)
+        await bot._ephemeral(interaction, "`question` is too long (max 300 chars).", title="Invalid Parameter", color=0xEF4444)
         return
     sk = (sitekey or "").strip() or None
     if sk:
         target = next((t for t in bot.settings.targets if t.sitekey == sk), None)
         if target is None:
-            await interaction.response.send_message("Unknown sitekey. See `/targets`.", ephemeral=True)
+            await bot._ephemeral(interaction, "Unknown sitekey. See `/targets`.", title="Unknown Sitekey", color=0xEF4444)
             return
         if not target.enabled:
-            await interaction.response.send_message(
-                "That sitekey is disabled in TARGETS. Enable it first or omit `sitekey` to review all enabled targets.",
-                ephemeral=True,
+            await bot._ephemeral(
+                interaction,
+                "That sitekey is disabled in `TARGETS`. Enable it first or omit `sitekey`.",
+                title="Sitekey Disabled",
+                color=0xF59E0B,
             )
             return
     await interaction.response.defer(ephemeral=True, thinking=True)
@@ -1525,17 +2031,22 @@ async def setup_cmd(
     except Exception as exc:
         log.exception("setup sampling failed")
         await interaction.followup.send(
-            f"Setup sampling failed: {type(exc).__name__}: {_clip(exc, 300)}", ephemeral=True
+            embed=_notice_embed(
+                "❌ Setup Sampling Failed",
+                f"```{type(exc).__name__}: {_clip(exc, 350)}```",
+                color=0xEF4444,
+            ),
+            ephemeral=True,
         )
         return
     if not result.samples:
         await interaction.followup.send(
-            _clip(
-                "No review samples found. Nothing pending was scraped (or all sampled variants already have decisions).\n"
-                + result.summary_text()
-                + "\nTry raising SETUP_MAX_ATTEMPTS / SETUP_TIME_LIMIT_SECONDS, another sitekey, `include_reviewed:true`, "
-                "or check `/targets` for cooldowns/autopass.",
-                1900,
+            embed=_notice_embed(
+                "No Review Samples Found",
+                f"No unreviewed challenges matched (or all sampled variants already have decisions).\n\n"
+                f"`{result.summary_text()}`\n\n"
+                "Try `include_reviewed:true`, another `sitekey`, or check `/targets`.",
+                color=0xF59E0B,
             ),
             ephemeral=True,
         )
@@ -1556,9 +2067,70 @@ async def setup_cmd(
     await bot._send_setup_card(session, interaction.followup.send)
 
 
+@app_commands.command(
+    name="review",
+    description="Fast review mode: show challenge image + details with Solvable / Scrap buttons to register DB",
+)
+@app_commands.describe(
+    samples="How many distinct question+variant cards to review (default 10, max 25)",
+    question="Only review challenges matching this question (optional)",
+    sitekey="Only sample this sitekey (default: all enabled sitekeys in random rotation)",
+    include_reviewed="Include variants that already have a saved decision (default false)",
+)
+async def review_cmd(
+    interaction: discord.Interaction,
+    samples: Optional[int] = None,
+    question: Optional[str] = None,
+    sitekey: Optional[str] = None,
+    include_reviewed: bool = False,
+) -> None:
+    bot = _bot(interaction)
+    if not bot._is_action_authorized(interaction):
+        await bot._deny(interaction)
+        return
+    if bot.client is None or bot.storage is None:
+        await bot._ephemeral(interaction, "Bot is still starting; try again shortly.", title="Please Wait")
+        return
+    want = 10 if samples is None else int(samples)
+    if want < 1 or want > 25:
+        await bot._ephemeral(
+            interaction, "`samples` must be between 1 and 25.", title="Invalid Parameter", color=0xEF4444
+        )
+        return
+    q = (question or "").strip() or None
+    if q and len(q) > 300:
+        await bot._ephemeral(
+            interaction, "`question` is too long (max 300 chars).", title="Invalid Parameter", color=0xEF4444
+        )
+        return
+    sk = (sitekey or "").strip() or None
+    if sk:
+        target = next((t for t in bot.settings.targets if t.sitekey == sk), None)
+        if target is None:
+            await bot._ephemeral(interaction, "Unknown sitekey. See `/targets`.", title="Unknown Sitekey", color=0xEF4444)
+            return
+        if not target.enabled:
+            await bot._ephemeral(
+                interaction,
+                "That sitekey is disabled in `TARGETS`. Enable it first or omit `sitekey`.",
+                title="Sitekey Disabled",
+                color=0xF59E0B,
+            )
+            return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    await bot.start_fast_review(
+        interaction,
+        samples=want,
+        question=q,
+        sitekey=sk,
+        include_reviewed=bool(include_reviewed),
+    )
+
+
 @scrap_cmd.autocomplete("sitekey")
 @collect_cmd.autocomplete("sitekey")
 @setup_cmd.autocomplete("sitekey")
+@review_cmd.autocomplete("sitekey")
 async def sitekey_autocomplete(
     interaction: discord.Interaction, current: str
 ) -> list[app_commands.Choice[str]]:
@@ -1601,7 +2173,7 @@ async def newest_cmd(interaction: discord.Interaction, count: Optional[int] = No
         await bot._deny(interaction)
         return
     if bot.storage is None:
-        await interaction.response.send_message("Storage is still starting.", ephemeral=True)
+        await bot._ephemeral(interaction, "Storage is still starting.", title="Please Wait")
         return
     limit = 10 if count is None else max(1, min(int(count), 25))
     await interaction.response.defer(ephemeral=True, thinking=True)
@@ -1613,44 +2185,44 @@ async def newest_cmd(interaction: discord.Interaction, count: Optional[int] = No
             f"({stats.get('families_baseline', 0)} known prompts seeded)."
         )
         if not include_baseline:
-            msg += "\nPass `include_baseline: True` to list the seeded catalog."
-        await interaction.followup.send(msg, ephemeral=True)
+            msg += "\nPass `include_baseline:True` to list the seeded catalog."
+        await interaction.followup.send(
+            embed=_notice_embed("No New Families Yet", msg, color=0x0EA5E9),
+            ephemeral=True,
+        )
         return
     lines = []
     for i, fam in enumerate(families, 1):
         sources = fam.get("sources") or []
-        src_bits = []
-        for src in sources[:2]:
-            if src.get("sitekey") == "baseline":
-                continue
-            src_bits.append(f"`{src.get('sitekey')}`")
-        src_txt = ", ".join(src_bits) if src_bits else "baseline catalog"
+        src_bits = [f"`{src.get('sitekey')}`" for src in sources[:2] if src.get("sitekey") != "baseline"]
+        src_txt = ", ".join(src_bits) if src_bits else "baseline"
         flag = " · baseline" if fam.get("is_baseline") else ""
         state = family_review_state(fam)
         state_icon = {
-            "unreviewed": "🆕 unreviewed",
-            "needs_review": "⚠️ needs review",
-            "solvable": "✅ model-solvable (skipped)",
-            "unsolvable": "❌ non-solvable (collected)",
-            "mixed": "🔀 mixed variants",
+            "unreviewed": "🆕 Unreviewed",
+            "needs_review": "⚠️ Needs review",
+            "solvable": "✅ Solvable",
+            "unsolvable": "❌ Non-solvable",
+            "mixed": "🔀 Mixed",
         }.get(state, state)
         variants = family_variants(fam)
         reviewed = sum(1 for st in variant_review_states(fam).values() if st is not None)
-        v_txt = f" · variants {reviewed}/{len(variants)}" if variants else ""
+        v_txt = f" ({reviewed}/{len(variants)} var)" if variants else ""
         lines.append(
-            f"**{i}. {_clip(fam.get('display_text'), 160)}**\n"
-            f"`{type_short(fam.get('request_type'), bool(fam.get('is_video')))}` · "
-            f"{kind_label(fam.get('kind', ''))} · captured from {src_txt} · "
-            f"first seen {_ts(fam.get('first_seen_at'))} · seen {fam.get('seen_count', 1)}×{flag}\n"
-            f"{state_icon}{v_txt}"
+            f"**{i}. {_clip(fam.get('display_text'), 130)}**\n"
+            f"　{type_display(fam.get('request_type'), bool(fam.get('is_video')))} · {src_txt} · "
+            f"{_ts(fam.get('first_seen_at'))} · **{fam.get('seen_count', 1)}×**{flag} · {state_icon}{v_txt}"
         )
     embed = discord.Embed(
-        title="Newest challenge families" + (" (incl. baseline)" if include_baseline else ""),
+        title="Newest Challenge Families" + (" (incl. baseline)" if include_baseline else ""),
         description=_clip("\n\n".join(lines), 4096),
         color=0x0EA5E9,
         timestamp=datetime.now(timezone.utc),
     )
-    embed.set_footer(text=f"new {stats.get('families_new', 0)} · baseline {stats.get('families_baseline', 0)} · total {stats.get('families_total', 0)}")
+    embed.set_author(name="🗂️ Challenge Catalog")
+    embed.set_footer(
+        text=f"New: {stats.get('families_new', 0)} · Baseline: {stats.get('families_baseline', 0)} · Total: {stats.get('families_total', 0)}"
+    )
     await interaction.followup.send(embed=embed, ephemeral=True)
 
 
@@ -1672,7 +2244,7 @@ async def subscribe_cmd(interaction: discord.Interaction) -> None:
         await bot._deny(interaction)
         return
     if bot.storage is None or interaction.channel is None:
-        await bot._ephemeral(interaction, "Storage is still starting.")
+        await bot._ephemeral(interaction, "Storage is still starting.", title="Please Wait")
         return
     await bot._defer_ephemeral(interaction)
     cid = str(interaction.channel.id)
@@ -1681,18 +2253,21 @@ async def subscribe_cmd(interaction: discord.Interaction) -> None:
         await bot.storage.add_subscription(cid, gid, str(interaction.user.id))
     except Exception as exc:
         log.exception("subscribe failed")
-        await bot._ephemeral(interaction, f"Could not subscribe: {type(exc).__name__}: {_clip(exc, 200)}")
+        await bot._ephemeral(
+            interaction,
+            f"Could not subscribe: {type(exc).__name__}: {_clip(exc, 200)}",
+            title="Subscribe Failed",
+            color=0xEF4444,
+        )
         return
     already = cid == str(bot.settings.discord_channel_id or "")
-    msg = f"✅ This channel (`{cid}`) is subscribed to new-challenge alerts."
+    msg = f"Channel `{cid}` is now subscribed to new-challenge alerts."
     if already:
-        msg += "\nIt is also the default `DISCORD_CHANNEL_ID`, so alerts already went here."
+        msg += "\n*(It is also the default `DISCORD_CHANNEL_ID`.)*"
     msg += (
-        "\nNew alerts are sent as embeds with a preview image and two buttons: "
-        "**Solvable** (mark model-solvable, nothing scraped) and **Scrap** "
-        "(collect now: 60 tasks, or 10 for video questions)."
+        "\n\nAlerts include a preview image and persistent **Solvable** / **Scrap** buttons."
     )
-    await bot._ephemeral(interaction, msg)
+    await bot._ephemeral(interaction, msg, title="✅ Subscribed to Alerts", color=0x22C55E)
 
 
 @app_commands.command(name="unsubscribe", description="Unsubscribe this channel from new-challenge alerts")
@@ -1702,7 +2277,7 @@ async def unsub_cmd(interaction: discord.Interaction) -> None:
         await bot._deny(interaction)
         return
     if bot.storage is None or interaction.channel is None:
-        await bot._ephemeral(interaction, "Storage is still starting.")
+        await bot._ephemeral(interaction, "Storage is still starting.", title="Please Wait")
         return
     await bot._defer_ephemeral(interaction)
     cid = str(interaction.channel.id)
@@ -1710,12 +2285,22 @@ async def unsub_cmd(interaction: discord.Interaction) -> None:
         removed = await bot.storage.remove_subscription(cid)
     except Exception as exc:
         log.exception("unsubscribe failed")
-        await bot._ephemeral(interaction, f"Could not unsubscribe: {type(exc).__name__}: {_clip(exc, 200)}")
+        await bot._ephemeral(
+            interaction,
+            f"Could not unsubscribe: {type(exc).__name__}: {_clip(exc, 200)}",
+            title="Unsubscribe Failed",
+            color=0xEF4444,
+        )
         return
-    msg = "✅ Removed this channel from alerts." if removed else "This channel was not subscribed."
+    msg = "Removed this channel from alert subscriptions." if removed else "This channel was not subscribed."
     if cid == str(bot.settings.discord_channel_id or ""):
-        msg += "\nNote: it is still the default `DISCORD_CHANNEL_ID` from the environment, so alerts will keep going here."
-    await bot._ephemeral(interaction, msg)
+        msg += "\n*Note: it remains configured as `DISCORD_CHANNEL_ID`, so default alerts still post here.*"
+    await bot._ephemeral(
+        interaction,
+        msg,
+        title="✅ Unsubscribed" if removed else "Not Subscribed",
+        color=0x22C55E if removed else 0x0EA5E9,
+    )
 
 
 @app_commands.command(name="cancel", description="Cancel the active collection in this channel")
@@ -1726,14 +2311,17 @@ async def cancel_cmd(interaction: discord.Interaction) -> None:
         return
     channel = interaction.channel
     if channel is None:
-        await interaction.response.send_message("This channel is not available.", ephemeral=True)
+        await bot._ephemeral(interaction, "This channel is not available.", title="Unavailable", color=0xEF4444)
         return
     handle = bot.active_jobs.get(channel.id)
     if handle is None:
-        await interaction.response.send_message("No active collection in this channel.", ephemeral=True)
+        await bot._ephemeral(interaction, "No active collection is running in this channel.", title="Nothing to Cancel")
         return
     if handle.task is not None and not handle.task.done():
         handle.task.cancel()
-    await interaction.response.send_message(
-        f"🛑 Cancelling job `{handle.request.job_id}` — temp files will be deleted.", ephemeral=True
+    await bot._ephemeral(
+        interaction,
+        f"Cancelling job `{handle.request.job_id}` — temporary media and ZIPs will be deleted.",
+        title="🛑 Cancelling Collection",
+        color=0xF59E0B,
     )

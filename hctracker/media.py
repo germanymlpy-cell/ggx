@@ -27,6 +27,8 @@ class DownloadedChallenge:
     total_bytes: int = 0
     tasks_checked: int = 0
     reference_matches: int = 0
+    example_images: list[str] = field(default_factory=list)
+    example_urls: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -203,11 +205,14 @@ class MediaDownloader:
         dest_dir: Path,
         *,
         reference: ImageFingerprint | None = None,
+        include_examples: bool = True,
     ) -> DownloadedChallenge:
         """Download all media for a challenge into dest_dir (created if needed).
 
-        When `reference` is given, only tasks whose background (or drag entity)
-        perceptually matches the reference image are kept.
+        Uses the dataset folder convention (`bg_0.jpg`/`.webm`, `piece_0.png`,
+        `example_0.jpg`). When `reference` is given, only tasks whose
+        background (or drag entity) perceptually matches the reference image
+        are kept.
         """
         dest_dir.mkdir(parents=True, exist_ok=True)
         result = DownloadedChallenge()
@@ -216,6 +221,7 @@ class MediaDownloader:
         max_file = self.max_file_bytes
         is_video = challenge.is_video
         media_kind = "video" if is_video else "image"
+        piece_counter = 0
 
         for i, task in enumerate(tasklist[:16]):
             if not isinstance(task, dict):
@@ -277,17 +283,19 @@ class MediaDownloader:
                 task_files.append({"name": rel_name, "bytes": len(data), "role": role})
                 result.files.append({"name": rel_name, "bytes": len(data), "role": role})
 
-            bg_name = f"task_{i:02d}_bg{bg_ext}"
+            bg_name = f"bg_{i}{bg_ext}"
             write_file(bg_name, bg_data, "video" if is_video else "bg")
 
             entities_meta: list[dict[str, Any]] = []
+            task_pieces = 0
             for j, ent, dl in entity_downloads:
                 if dl is None:
                     continue
                 data, ext, _mime = dl
                 if task_bytes + len(data) > max_task:
                     continue
-                ent_name = f"task_{i:02d}_entity_{j}{ext}"
+                ent_name = f"piece_{piece_counter + task_pieces}{ext}"
+                task_pieces += 1
                 write_file(ent_name, data, "entity")
                 entities_meta.append(
                     {
@@ -309,6 +317,7 @@ class MediaDownloader:
                 result.files = [f for f in result.files if f["name"] not in {p.name for p in written}]
                 continue
 
+            piece_counter += task_pieces
             entry: dict[str, Any] = {
                 "task_index": i,
                 "task_key": task.get("task_key"),
@@ -328,6 +337,30 @@ class MediaDownloader:
             # Keep checked/matched counters even when nothing was accepted.
             empty = DownloadedChallenge(tasks_checked=result.tasks_checked)
             return empty
+
+        if include_examples:
+            examples_raw = challenge.payload.get("requester_question_example")
+            if isinstance(examples_raw, str):
+                ex_list = [examples_raw]
+            elif isinstance(examples_raw, list):
+                ex_list = examples_raw
+            else:
+                ex_list = []
+            result.example_urls = [u for u in ex_list if isinstance(u, str) and u.startswith("http")]
+            for j, ex_url in enumerate(result.example_urls[:5]):
+                ex_cands = _video_candidates(ex_url) if is_video else _image_candidates(ex_url)
+                ex_dl = await self._download_one(ex_cands, media_kind, max_file)
+                if ex_dl is None:
+                    continue
+                ex_data, ex_ext, _ = ex_dl
+                if result.total_bytes + len(ex_data) > max_task:
+                    continue
+                ex_name = f"example_{j}{ex_ext}"
+                (dest_dir / ex_name).write_bytes(ex_data)
+                result.example_images.append(ex_name)
+                result.files.append({"name": ex_name, "bytes": len(ex_data), "role": "example"})
+                result.total_bytes += len(ex_data)
+
         return result
 
     async def download_bytes(self, url: str, max_bytes: int | None = None) -> tuple[bytes, str] | None:

@@ -346,6 +346,7 @@ class HCaptchaClient:
 
     def _new_session(self, proxy: str | None) -> tls_client.Session:
         session = tls_client.Session(client_identifier="chrome_131", random_tls_extension_order=True)
+        session.timeout_seconds = max(5, int(round(self.settings.hcaptcha_timeout)))
         pd = _proxy_dict(proxy)
         if pd:
             session.proxies = pd

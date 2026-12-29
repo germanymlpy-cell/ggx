@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import json
 import logging
@@ -632,6 +633,13 @@ def _render_dashboard(snap: dict[str, Any]) -> str:
 
     # ── HSW worker panel ─────────────────────────────────────────────────
     launch_mode = str(hsw.get("launch_mode") or "—")
+    rss_mb = hsw.get("rss_mb")
+    mem_lim = hsw.get("memory_limit_mb")
+    mem_txt = (
+        f"{_esc(rss_mb)} MB" + (f" / {_esc(mem_lim)} MB limit" if mem_lim else "")
+        if rss_mb is not None
+        else (f"limit {_esc(mem_lim)} MB" if mem_lim else "—")
+    )
     hsw_rows = _kv_rows(
         [
             ("hCaptcha API version", f'<span class="mono" title="{_esc(hc.get("version") or "")}">{_esc(str(hc.get("version") or "?")[:26])}{"…" if len(str(hc.get("version") or "")) > 26 else ""}</span>'),
@@ -641,6 +649,7 @@ def _render_dashboard(snap: dict[str, Any]) -> str:
             ("Last solve", f'{_esc(hsw.get("last_solve_seconds", 0))} s'),
             ("Video frames extracted", _fmt_num(hsw.get("video_frames", 0))),
             ("Worker threads", _pill(f'{_fmt_num(hsw.get("workers", 1))} × Playwright · shared pool', "violet")),
+            ("Process memory", _esc(mem_txt)),
         ]
     )
     hsw_panel = (
@@ -823,8 +832,9 @@ async def start_web_server(
         return secrets.compare_digest(str(supplied), key)
 
     async def health(request: web.Request) -> web.Response:
-        snap = await status_provider(quick=True)
+        snap = await asyncio.wait_for(status_provider(quick=True), timeout=4.0)
         coll = snap.get("collector") or {}
+        hsw_s = (snap.get("hcaptcha") or {}).get("hsw") or {}
         return web.json_response(
             {
                 "status": "ok",
@@ -834,6 +844,8 @@ async def start_web_server(
                 "bot_ready": bool((snap.get("bot") or {}).get("ready")),
                 "tracker_running": bool((snap.get("tracker") or {}).get("running")),
                 "active_jobs": len(coll.get("active_jobs") or []),
+                "rss_mb": hsw_s.get("rss_mb"),
+                "memory_limit_mb": hsw_s.get("memory_limit_mb"),
             }
         )
 
@@ -841,7 +853,7 @@ async def start_web_server(
         if not authorized(request):
             return web.json_response({"error": "unauthorized"}, status=401)
         try:
-            snap = await status_provider(quick=False)
+            snap = await asyncio.wait_for(status_provider(quick=False), timeout=10.0)
             return web.Response(
                 text=json.dumps(snap, default=str),
                 content_type="application/json",
@@ -854,7 +866,7 @@ async def start_web_server(
         if not authorized(request):
             return web.Response(status=401, text="Unauthorized: append ?key=ADMIN_API_KEY")
         try:
-            snap = await status_provider(quick=False)
+            snap = await asyncio.wait_for(status_provider(quick=False), timeout=10.0)
             return web.Response(text=_render_dashboard(snap), content_type="text/html")
         except Exception as exc:
             log.exception("dashboard render failed")

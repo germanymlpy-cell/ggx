@@ -952,7 +952,12 @@ class MongoStorage(BaseStorage):
     async def init(self) -> None:
         from pymongo import AsyncMongoClient
 
-        client = AsyncMongoClient(self.uri, serverSelectionTimeoutMS=5000, connectTimeoutMS=5000)
+        client = AsyncMongoClient(
+            self.uri,
+            serverSelectionTimeoutMS=5000,
+            connectTimeoutMS=5000,
+            socketTimeoutMS=10000,
+        )
         await client.admin.command("ping")
         self._client = client
         self._db = client[self.db_name]
