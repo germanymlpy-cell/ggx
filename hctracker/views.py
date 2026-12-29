@@ -263,3 +263,80 @@ class FastReviewView(discord.ui.View):
         except Exception:
             log.exception("stop review button failed (%s)", self.session_id)
             await _respond_error(interaction, "Could not stop review cleanly.")
+
+
+class TerminalView(discord.ui.View):
+    """Interactive controls for `/terminal` live activity console."""
+
+    def __init__(
+        self,
+        bot: Any,
+        session_id: str,
+        *,
+        filter_name: str = "all",
+        live: bool = True,
+    ) -> None:
+        super().__init__(timeout=None)
+        self.bot = bot
+        self.session_id = session_id
+        self.filter_name = filter_name
+        self.live = bool(live)
+
+        live_btn = discord.ui.Button(
+            label="Pause Live" if self.live else "Start Live",
+            style=discord.ButtonStyle.success if not self.live else discord.ButtonStyle.secondary,
+            emoji="⏸️" if self.live else "▶️",
+            row=0,
+        )
+        refresh_btn = discord.ui.Button(
+            label="Refresh",
+            style=discord.ButtonStyle.secondary,
+            emoji="🔄",
+            row=0,
+        )
+        clear_btn = discord.ui.Button(
+            label="Clear",
+            style=discord.ButtonStyle.secondary,
+            emoji="🧹",
+            row=0,
+        )
+        stop_btn = discord.ui.Button(
+            label="Close",
+            style=discord.ButtonStyle.danger,
+            emoji="⏹️",
+            row=0,
+        )
+        live_btn.callback = self._make_action("toggle_live")
+        refresh_btn.callback = self._make_action("refresh")
+        clear_btn.callback = self._make_action("clear")
+        stop_btn.callback = self._make_action("close")
+        for btn in (live_btn, refresh_btn, clear_btn, stop_btn):
+            self.add_item(btn)
+
+        filter_defs = (
+            ("all", "All", "📋"),
+            ("questions", "Questions", "❓"),
+            ("tracker", "Tracker", "📡"),
+            ("collect", "Collect", "📦"),
+            ("errors", "Errors", "⚠️"),
+        )
+        for key, label, emoji in filter_defs:
+            active = key == self.filter_name
+            fbtn = discord.ui.Button(
+                label=label,
+                style=discord.ButtonStyle.primary if active else discord.ButtonStyle.secondary,
+                emoji=emoji,
+                row=1,
+            )
+            fbtn.callback = self._make_action(f"filter:{key}")
+            self.add_item(fbtn)
+
+    def _make_action(self, action: str):
+        async def _cb(interaction: discord.Interaction) -> None:
+            try:
+                await self.bot.handle_terminal_action(interaction, self.session_id, action)
+            except Exception:
+                log.exception("terminal button failed (%s %s)", self.session_id, action)
+                await _respond_error(interaction, "Could not update terminal view.")
+
+        return _cb

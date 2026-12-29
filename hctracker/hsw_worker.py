@@ -47,6 +47,8 @@ import jwt
 import requests
 from playwright.sync_api import sync_playwright
 
+from .terminal import emit_terminal
+
 log = logging.getLogger("hctracker.hsw")
 
 
@@ -422,6 +424,7 @@ class HswWorker:
                     lane.mode_idx = idx
                     lane.launch_mode = label
                     log.info("HSW browser launched (%s) [worker %s]", label, label_n)
+                    emit_terminal("system", "HSW", f"Worker {label_n} browser ready ({label})")
                     lane.loaded_path = None
                     lane.browser_started = time.time()
                     lane.solves_since_start = 0
@@ -474,6 +477,11 @@ class HswWorker:
                     "HSW browser recycled after %d solve(s) / %.0fs [worker %s]",
                     solved_before, time.time() - prev_started, label_n,
                 )
+                emit_terminal(
+                    "system",
+                    "HSW",
+                    f"Worker {label_n} recycled after {solved_before} solve(s)",
+                )
 
         try:
             try:
@@ -481,6 +489,7 @@ class HswWorker:
             except Exception as exc:  # browser is retried lazily on the next job
                 lane.init_error = repr(exc)
                 log.error("Playwright browser launch failed [worker %s]: %s", label_n, exc)
+                emit_terminal("error", "HSW", f"Worker {label_n} launch failed: {str(exc)[:110]}")
                 try:
                     stop_browser()
                 except Exception:
@@ -554,6 +563,7 @@ class HswWorker:
                                 lane.errors += 1
                                 lane.last_error = job["error"]
                                 lane.last_error_at = time.time()
+                                emit_terminal("error", "HSW", f"Worker {label_n} solve failed: {str(exc2)[:100]}")
 
                     elif kind == "video_frame":
                         try:

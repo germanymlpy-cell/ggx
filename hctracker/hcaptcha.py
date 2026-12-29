@@ -28,6 +28,7 @@ from .hsw_worker import HswWorker
 from .models import Challenge, FetchResult, build_challenge
 from .motion import SEC_CH_UA, UA, generate_motion_data
 from .normalize import is_allowed_type
+from .terminal import emit_terminal
 
 log = logging.getLogger("hctracker.hcaptcha")
 
@@ -161,6 +162,7 @@ class HCaptchaClient:
                 if versions:
                     shared.version = versions[0]
                     shared.version_fetched_at = now
+                    emit_terminal("system", "API", f"hCaptcha version {shared.version[:12]}")
                     return shared.version
             except Exception as exc:
                 log.warning("could not fetch hCaptcha version: %s", exc)
@@ -223,10 +225,12 @@ class HCaptchaClient:
                 rt.last_error = result.error or "HTTP 429"
                 rt.last_error_at = now
                 log.warning("rate limited on %s (%s); cooling down %.0fs", target.sitekey, target.host, delay)
+                emit_terminal("error", "429", f"{target.label or target.host} ({target.host}) 429 cooldown {delay:.0f}s")
             else:
                 rt.errors += 1
                 rt.last_error = result.error or result.status
                 rt.last_error_at = now
+                emit_terminal("error", "ERR", f"{target.label or target.host}: {rt.last_error[:110]}")
                 # Small penalty so a dead host does not spin the loop.
                 if result.http_status and result.http_status >= 500:
                     rt.consecutive_rate_limits = max(rt.consecutive_rate_limits, 1)
@@ -294,6 +298,11 @@ class HCaptchaClient:
                 log.info(
                     "proxy #%d of %d cooling down %.0fs after %s (fail streak %d)",
                     idx + 1, len(self.settings.proxy_urls), delay, reason, fails,
+                )
+                emit_terminal(
+                    "error",
+                    "NET",
+                    f"Proxy #{idx + 1}/{len(self.settings.proxy_urls)} cooling {delay:.0f}s ({reason})",
                 )
             elif status in ("challenge", "autopass", "no_challenge"):
                 shared.proxy_failures.pop(idx, None)
@@ -379,6 +388,13 @@ class HCaptchaClient:
             if not transient or attempt + 1 >= max_tries:
                 break
             log.debug("retrying %s after %s", target.sitekey, result.error or result.status)
+            pidx = self._shared.proxy_index_by_url.get(proxy) if proxy else None
+            p_lbl = f"proxy #{pidx + 1}" if pidx is not None else "connection"
+            emit_terminal(
+                "error",
+                "NET",
+                f"{target.label or target.host} {p_lbl} dropped ({(result.error or result.status)[:60]}) -> retry",
+            )
         result.elapsed = round(time.time() - t0, 3)
         self._mark(target, result)
         return result

@@ -15,6 +15,7 @@ from .hcaptcha import HCaptchaClient
 from .models import Challenge, FetchResult
 from .normalize import is_allowed_type
 from .storage import BaseStorage
+from .terminal import emit_question, emit_terminal
 
 log = logging.getLogger("hctracker.tracker")
 
@@ -23,6 +24,7 @@ log = logging.getLogger("hctracker.tracker")
 class TrackerState:
     enabled: bool = True
     running: bool = False
+    paused: bool = False
     started_at: float | None = None
     last_cycle_started: float | None = None
     last_cycle_finished: float | None = None
@@ -37,6 +39,7 @@ class TrackerState:
         d = {
             "enabled": self.enabled,
             "running": self.running,
+            "paused": self.paused,
             "started_at": self.started_at,
             "last_cycle_started": self.last_cycle_started,
             "last_cycle_finished": self.last_cycle_finished,
@@ -75,6 +78,7 @@ class Tracker:
             self.state.paused = True
             self._resume_event.clear()
             log.info("tracker paused for review mode")
+            emit_terminal("tracker", "PAUS", "Tracker paused for /review mode")
 
     def resume(self, *, run_now: bool = False) -> None:
         """Resume tracker polling for new challenges."""
@@ -86,6 +90,7 @@ class Tracker:
             self._wake_event.set()
         if was_paused:
             log.info("tracker resumed (finding new challenges)")
+            emit_terminal("tracker", "POLL", "Tracker resumed — polling for new challenges")
 
     async def _wait_unpaused(self, stop_event: asyncio.Event) -> bool:
         """Block while paused; return True if stop was requested."""
@@ -124,14 +129,25 @@ class Tracker:
                 if not t.done():
                     t.cancel()
 
-    async def run(self, stop_event: asyncio.Event) -> None:
+    def trigger_now(self) -> None:
+        """Wake a sleeping tracker loop so the next cycle starts immediately."""
+        self._wake_event.set()
+
+    async def run(self, stop_event: asyncio.Event, *, immediate: bool = False) -> None:
+        self.state.enabled = True
         self.state.running = True
+        self.state.paused = self._paused
         self.state.started_at = time.time()
         try:
             if self.settings.seed_baseline:
                 try:
                     res = await self.storage.seed_baseline()
                     log.info("baseline catalog: %s", res)
+                    emit_terminal(
+                        "tracker",
+                        "BASE",
+                        f"Baseline catalog v{res.get('catalog_version', '?')} ({res.get('families', 0)} families)",
+                    )
                 except Exception as exc:
                     log.exception("baseline seeding failed: %s", exc)
                     self.state.last_error = f"baseline seeding failed: {exc}"
@@ -139,10 +155,13 @@ class Tracker:
             else:
                 log.info("SEED_BASELINE=false; every allowed prompt seen will alert")
 
-            if await self._sleep(stop_event, float(self.settings.tracker_startup_delay_seconds)):
-                return
+            if not immediate:
+                if await self._sleep(stop_event, float(self.settings.tracker_startup_delay_seconds)):
+                    return
             while not stop_event.is_set():
                 if await self._wait_unpaused(stop_event):
+                    break
+                if stop_event.is_set():
                     break
                 try:
                     await self.run_cycle()
@@ -180,6 +199,11 @@ class Tracker:
             self.state.last_cycle_finished = time.time()
             return self.state.last_cycle
         random.shuffle(jobs)
+        emit_terminal(
+            "tracker",
+            "POLL",
+            f"Cycle #{self.state.cycles + 1} started ({len(targets)} target(s) x {samples})",
+        )
 
         sem = asyncio.Semaphore(max(1, min(3, int(self.settings.tracker_samples_per_target) * len(targets))))
         stats: dict[str, Any] = {
@@ -219,6 +243,15 @@ class Tracker:
                 tinfo["challenges"] += 1
                 if not is_allowed_type(challenge.request_type):
                     stats["ignored_type"] += 1
+                    emit_question(
+                        "tracker_q",
+                        "IGN",
+                        challenge.request_type,
+                        challenge.is_video,
+                        target.label or target.host,
+                        challenge.question,
+                        note="ignored",
+                    )
                     return
                 try:
                     proc = await self.storage.process_challenge(challenge)
@@ -230,8 +263,11 @@ class Tracker:
                     stats["errors"] += 1
                     self.state.last_error = f"storage: {exc}"
                     self.state.last_error_at = time.time()
+                    emit_terminal("error", "ERR", f"Tracker storage failed: {str(exc)[:100]}")
                     return
                 self.state.total_observations += 1
+                q_display = str(family.get("display_text") or challenge.question)
+                src_label = target.label or target.host
                 if is_new:
                     stats["new"] += 1
                     tinfo["new"] += 1
@@ -241,6 +277,15 @@ class Tracker:
                         challenge.kind, family.get("display_text"), target.sitekey, target.host,
                         proc.variant_key, proc.variant_descriptor,
                     )
+                    emit_question(
+                        "tracker_q",
+                        "NEW",
+                        challenge.request_type,
+                        challenge.is_video,
+                        src_label,
+                        q_display,
+                        note=proc.variant_key,
+                    )
                     new_items.append((family, challenge, proc))
                 elif proc.is_new_variant:
                     stats["new_variants"] += 1
@@ -249,7 +294,26 @@ class Tracker:
                         family.get("display_text"), family.get("id"), proc.variant_key,
                         proc.variant_descriptor, target.sitekey, target.host,
                     )
+                    emit_question(
+                        "tracker_q",
+                        "VAR",
+                        challenge.request_type,
+                        challenge.is_video,
+                        src_label,
+                        q_display,
+                        note=proc.variant_key,
+                    )
                     new_items.append((family, challenge, proc))
+                else:
+                    emit_question(
+                        "tracker_q",
+                        "Q",
+                        challenge.request_type,
+                        challenge.is_video,
+                        src_label,
+                        q_display,
+                        note="known",
+                    )
             elif res.status == "autopass":
                 stats["autopass"] += 1
                 tinfo["autopass"] += 1
@@ -293,5 +357,15 @@ class Tracker:
             "tracker cycle %d: %d attempts, %d challenges, %d new, %d new variants, %d alerts, %d rate-limited, %d errors in %.1fs",
             self.state.cycles, stats["attempts"], stats["challenges"], stats["new"], stats["new_variants"],
             stats["alerts_sent"], stats["rate_limited"], stats["errors"], stats["duration_seconds"],
+        )
+        emit_terminal(
+            "tracker",
+            "POLL",
+            (
+                f"Cycle #{self.state.cycles} done: {stats['challenges']}/{stats['attempts']} ok · "
+                f"{stats['new']} new · {stats['new_variants']} var · {stats['alerts_sent']} alerts · "
+                f"{stats['rate_limited']} 429 · {stats['errors']} err ({stats['duration_seconds']}s)"
+            ),
+            collapse=False,
         )
         return stats

@@ -14,6 +14,7 @@ from typing import Any, Awaitable, Callable
 from aiohttp import web
 
 from .config import Settings
+from .terminal import TERMINAL_FILTERS, normalize_filter, terminal_feed
 
 log = logging.getLogger("hctracker.web")
 
@@ -335,6 +336,9 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .t-err { max-width: 210px; color: #fca5a5; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .t-err-none { color: var(--faint); }
 .sitekey { color: #fde68a; background: rgba(251, 191, 36, 0.08); border: 1px solid rgba(251, 191, 36, 0.16); padding: 2px 6px; border-radius: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; white-space: nowrap; }
+
+/* live terminal */
+.term-box { margin: 0; padding: 12px 14px; border-radius: 12px; border: 1px solid rgba(148, 163, 184, 0.14); background: rgba(6, 10, 20, 0.88); color: #cbd5e1; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; font-size: 11.5px; line-height: 1.55; max-height: 310px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* footer */
 .footer { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin-top: 22px; padding-top: 16px; border-top: 1px solid rgba(148, 163, 184, 0.1); color: var(--faint); font-size: 12px; }
@@ -764,6 +768,23 @@ def _render_dashboard(snap: dict[str, Any]) -> str:
         + "</tbody></table></div></section>"
     )
 
+    term_snap = terminal_feed.snapshot(filter_name="all", limit=24)
+    term_text = terminal_feed.format_entries(term_snap["entries"], max_chars=4800)
+    if not term_text:
+        term_text = "Waiting for tracker, collection, or review events..."
+    terminal_panel = (
+        f'<section class="panel section" id="terminal"><div class="panel-head">'
+        f'<h2 class="panel-title">{_icon("activity")}Live terminal feed</h2>'
+        f'<div class="chips" style="margin:0">'
+        f'<span class="chip">lines <b>{_fmt_num(term_snap["matched"])}</b></span>'
+        f'<span class="chip">questions <b>{_fmt_num(term_snap["questions"])}</b></span>'
+        f'<span class="chip{" chip-bad" if term_snap["errors"] else ""}">errors <b>{_fmt_num(term_snap["errors"])}</b></span>'
+        f'<a class="btn" href="/api/terminal" target="_blank" rel="noopener">Terminal API</a>'
+        '</div></div>'
+        '<div class="panel-note">Secret-free console stream (questions seen, tracker polls, jobs &amp; proxy events). Also available in Discord via <span class="mono">/terminal</span>.</div>'
+        f'<pre class="term-box">{_esc(term_text)}</pre></section>'
+    )
+
     html_doc = f"""<!doctype html>
 <html lang="en">
 <head>
@@ -806,6 +827,8 @@ def _render_dashboard(snap: dict[str, Any]) -> str:
   </section>
 
   {targets_panel}
+
+  {terminal_panel}
 
   <footer class="footer">
     <div>Only <span class="mono">image_drag_drop</span> and <span class="mono">image_label_area_select</span> (incl. video) are tracked.
@@ -863,6 +886,29 @@ async def start_web_server(
             log.exception("status provider failed")
             return web.json_response({"error": str(exc)}, status=500)
 
+    async def api_terminal(request: web.Request) -> web.Response:
+        if not authorized(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        fname = normalize_filter(request.query.get("filter"))
+        try:
+            limit = int(request.query.get("limit") or 50)
+        except ValueError:
+            limit = 50
+        snap = terminal_feed.snapshot(filter_name=fname, limit=max(1, min(100, limit)))
+        return web.json_response(
+            {
+                "ok": True,
+                "seq": snap["seq"],
+                "filter": snap["filter"],
+                "available_filters": list(TERMINAL_FILTERS),
+                "total": snap["total"],
+                "matched": snap["matched"],
+                "questions": snap["questions"],
+                "errors": snap["errors"],
+                "entries": [e.as_dict() for e in snap["entries"]],
+            }
+        )
+
     async def index(request: web.Request) -> web.Response:
         if not authorized(request):
             return web.Response(status=401, text="Unauthorized: append ?key=ADMIN_API_KEY")
@@ -877,6 +923,7 @@ async def start_web_server(
     app.router.add_get("/health", health)
     app.router.add_get("/healthz", health)
     app.router.add_get("/api/status", api_status)
+    app.router.add_get("/api/terminal", api_terminal)
 
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()

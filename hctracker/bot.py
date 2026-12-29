@@ -51,12 +51,14 @@ from .storage import (
     create_storage,
 )
 from .tracker import Tracker
+from .terminal import emit_terminal, normalize_filter, terminal_feed
 from .views import (
     AlertActionsView,
     CollectDynamicButton,
     FastReviewView,
     ModelSolveDynamicButton,
     SetupReviewView,
+    TerminalView,
 )
 
 log = logging.getLogger("hctracker.bot")
@@ -346,6 +348,21 @@ class FastReviewSession:
     created_at: float = field(default_factory=time.time)
 
 
+@dataclass
+class TerminalSession:
+    id: str
+    user_id: str
+    channel_id: str
+    filter_name: str = "all"
+    live: bool = True
+    stopped: bool = False
+    since_seq: int = 0
+    message: Any = None
+    live_task: asyncio.Task | None = None
+    live_until: float = 0.0
+    created_at: float = field(default_factory=time.time)
+
+
 class HCTrackerBot(commands.Bot):
     def __init__(self, settings: Settings) -> None:
         intents = discord.Intents.default()
@@ -363,6 +380,7 @@ class HCTrackerBot(commands.Bot):
         self.active_jobs: dict[int, JobHandle] = {}
         self.setup_sessions: dict[str, SetupSession] = {}
         self.review_sessions: dict[str, FastReviewSession] = {}
+        self.terminal_sessions: dict[str, TerminalSession] = {}
         self._queue_tasks: set[asyncio.Task] = set()
         self._bg_started = False
         self._closing = False
@@ -401,7 +419,8 @@ class HCTrackerBot(commands.Bot):
         log.info("registered persistent alert buttons (Solvable, Scrap)")
 
         for cmd in (
-            collect_cmd, scrap_cmd, setup_cmd, review_cmd, stop_review_cmd,
+            start_cmd, stop_cmd, collect_cmd, scrap_cmd, setup_cmd,
+            review_cmd, stop_review_cmd, terminal_cmd,
             status_cmd, newest_cmd, targets_cmd, subscribe_cmd, unsub_cmd, cancel_cmd,
         ):
             self.tree.add_command(cmd)
@@ -421,6 +440,8 @@ class HCTrackerBot(commands.Bot):
 
     async def on_ready(self) -> None:
         log.info("logged in as %s (id=%s)", self.user, getattr(self.user, "id", None))
+        db_kind = self.storage.kind if self.storage is not None else "n/a"
+        emit_terminal("system", "BOT", f"Logged in as {self.user} · DB {db_kind}")
         if self._bg_started:
             return
         self._bg_started = True
@@ -445,6 +466,8 @@ class HCTrackerBot(commands.Bot):
         self.tracker_stop.set()
         for sess in list(self.review_sessions.values()):
             self._stop_review_session(sess, resume_tracker=False)
+        for tsess in list(self.terminal_sessions.values()):
+            self._stop_terminal_session(tsess)
         for handle in list(self.active_jobs.values()):
             if handle.task is not None and not handle.task.done():
                 handle.task.cancel()
@@ -476,6 +499,57 @@ class HCTrackerBot(commands.Bot):
             await super().close()
         except Exception:
             pass
+
+    # ── 24/7 tracker start / stop ────────────────────────────────────────
+    def is_tracker_alive(self) -> bool:
+        return self._tracker_task is not None and not self._tracker_task.done()
+
+    async def start_tracker_loop(self, *, immediate: bool = True) -> str:
+        """Start (or wake) the 24/7 new-challenge tracker loop."""
+        if self.tracker is None:
+            return "no_tracker"
+        if self.review_sessions:
+            return "paused_review"
+        self.tracker.resume(run_now=False)
+        self.tracker.state.enabled = True
+        if self.is_tracker_alive():
+            if immediate:
+                self.tracker.trigger_now()
+                emit_terminal("tracker", "STRT", "Triggered immediate tracker poll via /start")
+            return "triggered"
+        self.tracker_stop.clear()
+        self._tracker_task = asyncio.create_task(
+            self.tracker.run(self.tracker_stop, immediate=immediate),
+            name="tracker",
+        )
+        emit_terminal("tracker", "STRT", "Started 24/7 new-challenge tracker via /start")
+        return "started"
+
+    async def stop_tracker_loop(self) -> str:
+        """Stop the 24/7 background tracker loop without stopping the bot."""
+        if self.tracker is None:
+            return "no_tracker"
+        task = self._tracker_task
+        was_running = (task is not None and not task.done()) or self.tracker.state.running
+        if not was_running:
+            self.tracker._paused = False
+            self.tracker.state.paused = False
+            self.tracker.state.running = False
+            self._tracker_task = None
+            return "already_stopped"
+        self.tracker_stop.set()
+        self._tracker_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await asyncio.wait([task], timeout=5.0)
+            except Exception:
+                pass
+        self.tracker._paused = False
+        self.tracker.state.paused = False
+        self.tracker.state.running = False
+        emit_terminal("tracker", "STOP", "Stopped 24/7 tracker via /stop")
+        return "stopped"
 
     # ── background loops ─────────────────────────────────────────────────
     async def _cleanup_loop(self) -> None:
@@ -729,7 +803,11 @@ class HCTrackerBot(commands.Bot):
     async def _on_new_challenge(self, family: dict[str, Any], challenge: Any, result: Any = None) -> int:
         if self.notifier is None:
             return 0
-        return await self.notifier.notify_new(self, family, challenge, result)
+        sent = await self.notifier.notify_new(self, family, challenge, result)
+        if sent:
+            q_txt = str(family.get("display_text") or getattr(challenge, "question", "") or "")[:75]
+            emit_terminal("tracker", "ALRT", f"Sent new-drop alert ({sent} ch): {q_txt}")
+        return sent
 
     # ── job plumbing ─────────────────────────────────────────────────────
     def _job_done_callback(self, task: asyncio.Task) -> None:
@@ -1080,6 +1158,8 @@ class HCTrackerBot(commands.Bot):
             await self._ephemeral(interaction, "That challenge is not in the database anymore.")
             return
         state = family_review_state(family)
+        q_txt = str(family.get("display_text") or "")[:70]
+        emit_terminal("review", "SAVE", f"✅ Solvable (alert) · {q_txt} [{variant_key[:10]}]")
         embed = None
         message = interaction.message
         if message is not None and getattr(message, "embeds", None):
@@ -1204,6 +1284,9 @@ class HCTrackerBot(commands.Bot):
             sample.reviewed_count = sum(1 for st in variant_review_states(family).values() if st is not None)
             sample.variant_count = len(family_variants(family))
         session.decisions.append(decision)
+        if decision is not None:
+            mark = "✅ Solvable" if decision else "❌ Unsolvable"
+            emit_terminal("review", "SAVE", f"{mark} (/setup) · {sample.question[:65]} [{sample.variant_key[:10]}]")
         # Advance before awaiting anything so a double-click on the same card cannot
         # record a second decision while the edit is in flight.
         session.index += 1
@@ -1243,7 +1326,11 @@ class HCTrackerBot(commands.Bot):
             session.producer_task.cancel()
         self.review_sessions.pop(session.id, None)
         if resume_tracker and self.tracker is not None and not self.review_sessions:
-            self.tracker.resume(run_now=True)
+            if self.is_tracker_alive():
+                self.tracker.resume(run_now=True)
+            else:
+                self.tracker._paused = False
+                self.tracker.state.paused = False
 
     async def _edit_review_message(
         self,
@@ -1288,9 +1375,14 @@ class HCTrackerBot(commands.Bot):
             ),
             inline=True,
         )
+        tracker_msg = (
+            "🟢 Resumed polling all enabled sitekeys for new challenges."
+            if (self.is_tracker_alive() and self.tracker is not None and not self.tracker.state.paused)
+            else "⏹️ Tracker stopped — run `/start` to resume 24/7 new-challenge tracking."
+        )
         embed.add_field(
             name="Background Tracker",
-            value=f"🟢 Resumed polling all enabled sitekeys for new challenges.\nReason: {reason}",
+            value=f"{tracker_msg}\nReason: {reason}",
             inline=True,
         )
         if session.scrape_summary:
@@ -1473,6 +1565,11 @@ class HCTrackerBot(commands.Bot):
         session.decisions.append((sample, solvable))
         session.index += 1
         session.wake.set()
+        emit_terminal(
+            "review",
+            "SAVE",
+            f"{'✅ Solvable' if solvable else '📥 Scrap'} (/review) · {sample.question[:65]} [{sample.variant_key[:10]}]",
+        )
 
         if session.index >= len(session.samples) and not session.scrape_done and not session.stopped:
             wait_embed = _notice_embed(
@@ -1571,6 +1668,278 @@ class HCTrackerBot(commands.Bot):
             title="❌ Command Error",
             color=0xEF4444,
         )
+
+    # ── /terminal live activity console ──────────────────────────────────
+    def _stop_terminal_session(self, session: TerminalSession) -> None:
+        session.live = False
+        session.stopped = True
+        if session.live_task is not None and not session.live_task.done():
+            session.live_task.cancel()
+        session.live_task = None
+        self.terminal_sessions.pop(session.id, None)
+
+    def _terminal_state_sig(self) -> tuple[Any, ...]:
+        t = self.tracker.state if self.tracker is not None else None
+        return (
+            terminal_feed.latest_seq(),
+            bool(t and t.running),
+            bool(t and t.paused),
+            int(t.cycles) if t else 0,
+            len(self.active_jobs),
+            len(self.review_sessions),
+        )
+
+    def build_terminal_embed(
+        self,
+        session: TerminalSession,
+        *,
+        note: str | None = None,
+    ) -> discord.Embed:
+        snap = terminal_feed.snapshot(
+            filter_name=session.filter_name,
+            since_seq=session.since_seq,
+            limit=22,
+        )
+        entries = snap["entries"]
+        body = terminal_feed.format_entries(entries, max_chars=3250)
+        if not body:
+            body = f"Waiting for events matching filter '{session.filter_name}'..."
+
+        t = self.tracker.state if self.tracker is not None else None
+        if t is None:
+            t_txt = "🟡 Tracker init"
+        elif t.paused:
+            t_txt = f"⏸️ Paused (/review · cycle #{t.cycles})"
+        elif t.running:
+            t_txt = f"🟢 Tracking (cycle #{t.cycles})"
+        elif t.enabled:
+            t_txt = "🟡 Tracker stopped"
+        else:
+            t_txt = "⚪ Tracker off"
+
+        proxy_s = self.client.proxy_snapshot() if self.client is not None else {}
+        p_tot = int(proxy_s.get("total") or 0)
+        p_cool = int(proxy_s.get("cooling_down") or 0)
+        header_bits = [t_txt]
+        if self.active_jobs:
+            header_bits.append(f"📦 {len(self.active_jobs)} job(s)")
+        if self.review_sessions:
+            header_bits.append("⚡ Review active")
+        if p_tot:
+            header_bits.append(f"🌐 {p_tot} proxies" + (f" ({p_cool} cooling)" if p_cool else ""))
+
+        filter_titles = {
+            "all": "All Activity",
+            "questions": "Questions Seen",
+            "tracker": "Tracker Polls & Drops",
+            "collect": "Collect / Scrap Jobs",
+            "review": "Review / Setup",
+            "errors": "Errors, 429s & Proxies",
+        }
+        flabel = filter_titles.get(session.filter_name, session.filter_name)
+        desc = f"{' · '.join(header_bits)}\n```txt\n{body}\n```"
+        if note:
+            desc += f"\n*{_clip(note, 180)}*"
+
+        if session.stopped:
+            color = 0x64748B
+            live_txt = "⏹️ Static snapshot"
+        elif session.live:
+            color = 0x22C55E
+            rem = max(0, int(session.live_until - time.time()))
+            live_txt = f"🔴 LIVE auto-refresh ({rem // 60}m {rem % 60:02d}s left)"
+        else:
+            color = 0x0EA5E9
+            live_txt = "⏸️ Live paused — click ▶️ Start Live or 🔄 Refresh"
+
+        embed = discord.Embed(
+            title=f"{flabel} · {snap['matched']} line(s)",
+            description=_clip(desc, 4096),
+            color=color,
+            timestamp=datetime.now(timezone.utc),
+        )
+        embed.set_author(name="🖥️ Live Operations Terminal")
+        embed.set_footer(
+            text=_clip(
+                f"{live_txt} · Qs {snap['questions']} · Errors {snap['errors']} · Seq #{snap['seq']}",
+                2048,
+            )
+        )
+        return embed
+
+    async def _terminal_live_loop(self, session: TerminalSession) -> None:
+        last_key = self._terminal_state_sig()
+        last_edit = time.monotonic()
+        try:
+            while session.live and not session.stopped and not self._closing and session.message is not None:
+                rem = session.live_until - time.time()
+                if rem <= 0:
+                    session.live = False
+                    try:
+                        await session.message.edit(
+                            content=None,
+                            embed=self.build_terminal_embed(
+                                session,
+                                note="Live tail auto-paused after 5m. Click ▶️ Start Live to resume.",
+                            ),
+                            view=TerminalView(self, session.id, filter_name=session.filter_name, live=False),
+                        )
+                    except Exception:
+                        pass
+                    break
+
+                await terminal_feed.wait_for_update(last_key[0], timeout=min(4.0, max(0.5, rem)))
+                if not session.live or session.stopped or self._closing:
+                    break
+                cur_key = self._terminal_state_sig()
+                if cur_key == last_key:
+                    continue
+                now_m = time.monotonic()
+                wait_edit = 3.5 - (now_m - last_edit)
+                if wait_edit > 0:
+                    await asyncio.sleep(wait_edit)
+                if not session.live or session.stopped or self._closing:
+                    break
+                last_key = self._terminal_state_sig()
+                last_edit = time.monotonic()
+                try:
+                    await session.message.edit(
+                        content=None,
+                        embed=self.build_terminal_embed(session),
+                        view=TerminalView(
+                            self,
+                            session.id,
+                            filter_name=session.filter_name,
+                            live=session.live,
+                        ),
+                    )
+                except discord.NotFound:
+                    self._stop_terminal_session(session)
+                    break
+                except Exception as exc:
+                    log.debug("terminal live edit failed: %s", exc)
+        except asyncio.CancelledError:
+            pass
+
+    def _start_terminal_live_task(self, session: TerminalSession) -> None:
+        if session.live_task is not None and not session.live_task.done():
+            session.live_task.cancel()
+        session.live_until = time.time() + 300.0
+        session.live = True
+        session.live_task = asyncio.create_task(
+            self._terminal_live_loop(session), name=f"terminal-{session.id}"
+        )
+        self._track_queue_task(session.live_task)
+
+    async def start_terminal(
+        self,
+        interaction: discord.Interaction,
+        *,
+        filter_name: str = "all",
+        live: bool = True,
+    ) -> None:
+        now = time.time()
+        chan_id = str(interaction.channel_id or "")
+        # Stop older terminal live loops in this channel (or expired > 1h) cleanly.
+        for sid, old in list(self.terminal_sessions.items()):
+            if (old.channel_id == chan_id and old.live) or (now - old.created_at > 3600):
+                was_live = old.live
+                self._stop_terminal_session(old)
+                if was_live and old.message is not None:
+                    try:
+                        await old.message.edit(
+                            content=None,
+                            embed=self.build_terminal_embed(old, note="Replaced by newer /terminal session"),
+                            view=None,
+                        )
+                    except Exception:
+                        pass
+
+        session = TerminalSession(
+            id=uuid.uuid4().hex[:8],
+            user_id=str(interaction.user.id),
+            channel_id=chan_id,
+            filter_name=normalize_filter(filter_name),
+            live=bool(live),
+            live_until=(now + 300.0) if live else 0.0,
+        )
+        self.terminal_sessions[session.id] = session
+        view = TerminalView(self, session.id, filter_name=session.filter_name, live=session.live)
+        embed = self.build_terminal_embed(session)
+        try:
+            await interaction.edit_original_response(content=None, embed=embed, view=view)
+            session.message = await interaction.original_response()
+        except Exception as exc:
+            self._stop_terminal_session(session)
+            await self._fail_thinking(interaction, f"Could not open terminal: {exc}")
+            return
+        if session.live and session.message is not None:
+            self._start_terminal_live_task(session)
+
+    async def handle_terminal_action(
+        self,
+        interaction: discord.Interaction,
+        session_id: str,
+        action: str,
+    ) -> None:
+        if not self._is_action_authorized(interaction):
+            await self._deny(interaction)
+            return
+        if not await self._defer_update(interaction):
+            return
+        session = self.terminal_sessions.get(session_id)
+        if session is None or session.stopped:
+            await self._ephemeral(
+                interaction,
+                "This terminal session has been closed. Run `/terminal` again.",
+                title="Terminal Closed",
+            )
+            return
+        if session.message is None and getattr(interaction, "message", None) is not None:
+            session.message = interaction.message
+
+        note: str | None = None
+        if action == "close":
+            self._stop_terminal_session(session)
+            if session.message is not None:
+                await session.message.edit(
+                    content=None,
+                    embed=self.build_terminal_embed(session, note="Terminal closed"),
+                    view=None,
+                )
+            else:
+                await interaction.edit_original_response(
+                    content=None,
+                    embed=self.build_terminal_embed(session, note="Terminal closed"),
+                    view=None,
+                )
+            return
+
+        if action == "toggle_live":
+            if session.live:
+                session.live = False
+                if session.live_task is not None and not session.live_task.done():
+                    session.live_task.cancel()
+                session.live_task = None
+                note = "Live auto-refresh paused"
+            else:
+                self._start_terminal_live_task(session)
+                note = "Live auto-refresh resumed (5m window)"
+        elif action == "clear":
+            session.since_seq = terminal_feed.latest_seq()
+            note = "Screen cleared — showing new events from here"
+        elif action.startswith("filter:"):
+            session.filter_name = normalize_filter(action.split(":", 1)[1])
+
+        view = TerminalView(self, session.id, filter_name=session.filter_name, live=session.live)
+        embed = self.build_terminal_embed(session, note=note)
+        if session.message is not None:
+            try:
+                await session.message.edit(content=None, embed=embed, view=view)
+                return
+            except Exception:
+                pass
+        await interaction.edit_original_response(content=None, embed=embed, view=view)
 
     # ── status snapshots / embeds ────────────────────────────────────────
     async def get_status_snapshot(self, quick: bool = False) -> dict[str, Any]:
@@ -1793,6 +2162,125 @@ class HCTrackerBot(commands.Bot):
 
 def _bot(interaction: discord.Interaction) -> HCTrackerBot:
     return interaction.client  # type: ignore[return-value]
+
+
+@app_commands.command(
+    name="start",
+    description="Start the 24/7 background tracker to alert on new challenge drops",
+)
+async def start_cmd(interaction: discord.Interaction) -> None:
+    bot = _bot(interaction)
+    if not bot._is_action_authorized(interaction):
+        await bot._deny(interaction)
+        return
+    if not await bot._defer_thinking(interaction):
+        return
+    if bot.tracker is None:
+        await bot._fail_thinking(interaction, "Bot is still initializing; try again in a few seconds.")
+        return
+
+    outcome = await bot.start_tracker_loop(immediate=True)
+    if outcome == "paused_review":
+        await interaction.edit_original_response(
+            content=None,
+            embed=_notice_embed(
+                "⏸️ Review Mode Active",
+                "`/review` currently has background tracking paused.\n"
+                "Click **⏹️ Stop Review** or run `/stop_review` to resume 24/7 new-challenge alerts.",
+                color=0xF59E0B,
+            ),
+        )
+        return
+
+    s = bot.settings
+    enabled_n = sum(1 for t in s.targets if t.enabled)
+    subs = 0
+    if bot.storage is not None:
+        try:
+            subs = len(await asyncio.wait_for(bot.storage.list_subscriptions(), timeout=3.0))
+        except Exception:
+            pass
+    alert_dest = (
+        f"<#{s.discord_channel_id}>" if s.discord_channel_id else (f"{subs} subscribed channel(s)" if subs else "⚠️ None — run `/subscribe` in your alert channel")
+    )
+    if subs and s.discord_channel_id:
+        alert_dest += f" + {subs} subscriber(s)"
+
+    st = bot.tracker.state
+    title = (
+        "🟢 24/7 Tracker Started"
+        if outcome == "started"
+        else "🟢 24/7 Tracker Already Running · Polling Now"
+    )
+    embed = discord.Embed(
+        title="Continuous New-Challenge Monitoring Active",
+        description=(
+            f"Watching **{enabled_n}** enabled target(s) every **{s.tracker_interval_seconds}s** "
+            f"(**{s.tracker_samples_per_target}** samples/target) and alerting immediately on new drops."
+        ),
+        color=0x22C55E,
+        timestamp=datetime.now(timezone.utc),
+    )
+    embed.set_author(name=title)
+    embed.add_field(name="Alert Destination", value=_clip(alert_dest, 1024), inline=True)
+    embed.add_field(
+        name="Catalog Mode",
+        value=(
+            "Baseline v2 (`SEED_BASELINE=true`)\nAlerts on new families & new variants"
+            if s.seed_baseline
+            else "Alert all (`SEED_BASELINE=false`)\nAlerts on every unseen prompt"
+        ),
+        inline=True,
+    )
+    embed.add_field(
+        name="Progress So Far",
+        value=f"Cycles: **{st.cycles}** · New: **{st.total_new}** · Observations: **{st.total_observations}**",
+        inline=False,
+    )
+    embed.set_footer(text="Use /terminal to watch live activity · /stop to pause 24/7 tracking")
+    await interaction.edit_original_response(content=None, embed=embed)
+
+
+@app_commands.command(
+    name="stop",
+    description="Stop the 24/7 background new-challenge tracker",
+)
+async def stop_cmd(interaction: discord.Interaction) -> None:
+    bot = _bot(interaction)
+    if not bot._is_action_authorized(interaction):
+        await bot._deny(interaction)
+        return
+    if not await bot._defer_thinking(interaction):
+        return
+    if bot.tracker is None:
+        await bot._fail_thinking(interaction, "Tracker is not initialized yet.")
+        return
+
+    outcome = await bot.stop_tracker_loop()
+    st = bot.tracker.state
+    if outcome == "already_stopped":
+        embed = discord.Embed(
+            title="Tracker Is Already Stopped",
+            description="No background new-challenge polling is currently running.\nRun `/start` to turn 24/7 tracking back on.",
+            color=0x64748B,
+            timestamp=datetime.now(timezone.utc),
+        )
+        embed.set_author(name="⏹️ 24/7 Tracker Stopped")
+    else:
+        embed = discord.Embed(
+            title="Background New-Challenge Tracking Stopped",
+            description="Stopped the 24/7 polling loop cleanly. Bot commands, `/review`, `/collect`, and `/scrap` remain available.",
+            color=0xEF4444,
+            timestamp=datetime.now(timezone.utc),
+        )
+        embed.set_author(name="🛑 24/7 Tracker Stopped")
+    embed.add_field(
+        name="Session Totals",
+        value=f"Cycles: **{st.cycles}** · New: **{st.total_new}** · Observations: **{st.total_observations}**",
+        inline=False,
+    )
+    embed.set_footer(text="Run /start anytime to resume 24/7 new-drop alerts")
+    await interaction.edit_original_response(content=None, embed=embed)
 
 
 @app_commands.command(
@@ -2189,11 +2677,20 @@ async def stop_review_cmd(interaction: discord.Interaction) -> None:
     sessions = list(bot.review_sessions.values())
     if not sessions:
         if bot.tracker is not None and bot.tracker.state.paused:
-            bot.tracker.resume(run_now=True)
+            if bot.is_tracker_alive():
+                bot.tracker.resume(run_now=True)
+            else:
+                bot.tracker._paused = False
+                bot.tracker.state.paused = False
+        msg = (
+            "No active `/review` session. Background tracker is polling for new challenges."
+            if bot.is_tracker_alive()
+            else "No active `/review` session. Tracker is stopped — run `/start` to begin 24/7 tracking."
+        )
         await bot._ephemeral(
             interaction,
-            "No active `/review` session. Background tracker is polling for new challenges.",
-            title="Tracker Active",
+            msg,
+            title="Tracker Active" if bot.is_tracker_alive() else "Tracker Stopped",
         )
         return
     total_saved = 0
@@ -2210,12 +2707,49 @@ async def stop_review_cmd(interaction: discord.Interaction) -> None:
                 )
             except Exception:
                 pass
+    tail_msg = (
+        f"Stopped review mode (**{total_saved}** variant(s) registered) and resumed finding new challenges."
+        if bot.is_tracker_alive()
+        else f"Stopped review mode (**{total_saved}** variant(s) registered). Run `/start` to resume 24/7 tracking."
+    )
     await bot._ephemeral(
         interaction,
-        f"Stopped review mode (**{total_saved}** variant(s) registered) and resumed finding new challenges.",
-        title="⏹️ Review Stopped · Tracker Resumed",
+        tail_msg,
+        title="⏹️ Review Stopped · Tracker Resumed" if bot.is_tracker_alive() else "⏹️ Review Stopped",
         color=0x22C55E,
     )
+
+
+@app_commands.command(
+    name="terminal",
+    description="Open a live operations terminal showing clean logs, questions seen, tracker polls & errors",
+)
+@app_commands.describe(
+    filter="Filter console entries (default: All activity)",
+    live="Auto-refresh in place when new activity arrives (default: True)",
+)
+@app_commands.choices(
+    filter=[
+        app_commands.Choice(name="All activity", value="all"),
+        app_commands.Choice(name="Questions & challenges seen", value="questions"),
+        app_commands.Choice(name="Tracker polls & new drops", value="tracker"),
+        app_commands.Choice(name="Collect & /scrap jobs", value="collect"),
+        app_commands.Choice(name="Review & /setup decisions", value="review"),
+        app_commands.Choice(name="Errors, 429s & proxy drops", value="errors"),
+    ]
+)
+async def terminal_cmd(
+    interaction: discord.Interaction,
+    filter: Optional[str] = None,
+    live: bool = True,
+) -> None:
+    bot = _bot(interaction)
+    if not bot._is_action_authorized(interaction):
+        await bot._deny(interaction)
+        return
+    if not await bot._defer_thinking(interaction):
+        return
+    await bot.start_terminal(interaction, filter_name=filter or "all", live=bool(live))
 
 
 @scrap_cmd.autocomplete("sitekey")

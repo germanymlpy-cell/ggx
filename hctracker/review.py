@@ -32,6 +32,7 @@ from .storage import (
     family_variants,
     variant_review_states,
 )
+from .terminal import emit_question
 from .variants import VariantInfo, build_variant
 
 log = logging.getLogger("hctracker.review")
@@ -456,6 +457,15 @@ async def scrape_review_samples(
             res_cb = on_sample(sample)
             if asyncio.iscoroutine(res_cb):
                 await res_cb
+        emit_question(
+            "review_q",
+            "REV",
+            challenge.request_type,
+            challenge.is_video,
+            target.label or target.host,
+            sample.question,
+            note=variant_key,
+        )
         log.info(
             "setup sample %d/%d: [%s] %s (%s, variant %s) via %s",
             len(result.samples), want, challenge.kind, challenge.question[:60], challenge.sitekey,

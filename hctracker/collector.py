@@ -55,6 +55,7 @@ from .storage import (
     match_family_in_list,
     policy_skips_family,
 )
+from .terminal import emit_question, emit_terminal
 from .variants import build_variant
 
 log = logging.getLogger("hctracker.collector")
@@ -979,6 +980,12 @@ class Collector:
         self.live_progress = progress
         progress.phase = "collecting"
         await self._emit(progress_cb, progress)
+        emit_terminal(
+            "collect",
+            "JOB",
+            f"Start {request.job_id} ({request.origin}): \"{question[:65]}\" quota {total} · {request.parallel_workers}w",
+            collapse=False,
+        )
 
         try:
             artifacts = await self._collect_inner(
@@ -992,12 +999,20 @@ class Collector:
                 time_limit=time_limit,
                 progress_cb=progress_cb,
             )
+            if isinstance(artifacts, BatchArtifacts):
+                emit_terminal(
+                    "collect",
+                    "JOB",
+                    f"Done {request.job_id}: {len(artifacts.tasks)}/{total} tasks -> {len(artifacts.parts)} ZIP(s) ({artifacts.progress.get('elapsed', 0)}s)",
+                    collapse=False,
+                )
             return artifacts
         except asyncio.CancelledError:
             progress.phase = "cancelled"
             progress.finished_at = time.time()
             progress.message = "cancelled"
             shutil.rmtree(job_dir, ignore_errors=True)
+            emit_terminal("collect", "JOB", f"Cancelled {request.job_id} ({progress.accepted}/{total} tasks)")
             await self._emit(progress_cb, progress)
             raise
         except Exception as exc:
@@ -1005,6 +1020,7 @@ class Collector:
             progress.finished_at = time.time()
             progress.message = f"{type(exc).__name__}: {exc}"
             shutil.rmtree(job_dir, ignore_errors=True)
+            emit_terminal("error", "JOB", f"Failed {request.job_id}: {type(exc).__name__}: {str(exc)[:100]}")
             await self._emit(progress_cb, progress)
             raise
 
@@ -1248,21 +1264,67 @@ class Collector:
                     local_cooldown.pop(target.sitekey, None)
                     challenge: Challenge = result.challenge
                     variant = build_variant(challenge)
+                    src_label = target.label or target.host
                     if not is_allowed_type(challenge.request_type):
                         progress.ignored_type += 1
+                        emit_question(
+                            "collect_q",
+                            "IGN",
+                            challenge.request_type,
+                            challenge.is_video,
+                            src_label,
+                            challenge.question,
+                            note="ignored",
+                        )
                     elif matcher is not None and not matcher.matches(
                         challenge.canonical, challenge.request_type, challenge.is_video
                     ):
                         progress.skipped_question += 1
+                        emit_question(
+                            "collect_q",
+                            "SKIP",
+                            challenge.request_type,
+                            challenge.is_video,
+                            src_label,
+                            challenge.question,
+                            note="other Q",
+                        )
                     elif challenge.kind in ("drag_drop", "area_select") and counts["drag_drop"] + counts["area_select"] >= drag_cap:
                         progress.skipped_caps += 1
+                        emit_question(
+                            "collect_q",
+                            "SKIP",
+                            challenge.request_type,
+                            challenge.is_video,
+                            src_label,
+                            challenge.question,
+                            note="cap",
+                        )
                     elif challenge.kind == "video" and counts["video"] >= video_cap:
                         progress.skipped_caps += 1
+                        emit_question(
+                            "collect_q",
+                            "SKIP",
+                            challenge.request_type,
+                            challenge.is_video,
+                            src_label,
+                            challenge.question,
+                            note="video cap",
+                        )
                     elif policy != "off" and policy_skips_family(
                         resolve_challenge_family(families, challenge), variant.key, policy
                     ):
                         progress.skipped_policy += 1
                         tstat["skipped_policy"] += 1
+                        emit_question(
+                            "collect_q",
+                            "SKIP",
+                            challenge.request_type,
+                            challenge.is_video,
+                            src_label,
+                            challenge.question,
+                            note=f"solvable {variant.key[:10]}",
+                        )
                     else:
                         staging = job_dir / "staging" / uuid.uuid4().hex[:12]
                         try:
@@ -1276,12 +1338,22 @@ class Collector:
                             log.warning("media download failed for %s: %s", challenge.question[:60], exc)
                             shutil.rmtree(staging, ignore_errors=True)
                             progress.download_failed += 1
+                            emit_terminal("error", "ERR", f"Media download failed ({src_label}): {str(exc)[:90]}")
                             await maybe_emit()
                             continue
                         if reference_fp is not None:
                             progress.reference_checked += downloaded.tasks_checked
                             if downloaded.tasks_checked and not downloaded.ok:
                                 progress.reference_rejected += downloaded.tasks_checked
+                                emit_question(
+                                    "collect_q",
+                                    "SKIP",
+                                    challenge.request_type,
+                                    challenge.is_video,
+                                    src_label,
+                                    challenge.question,
+                                    note="ref mismatch",
+                                )
                         if not downloaded.ok:
                             shutil.rmtree(staging, ignore_errors=True)
                             if reference_fp is None or not downloaded.tasks_checked:
@@ -1363,6 +1435,15 @@ class Collector:
                                         len(tasks), total, challenge.kind, challenge.question[:70], challenge.sitekey,
                                         variant.key, target.host,
                                         " [reference match]" if ref_match else "",
+                                    )
+                                    emit_question(
+                                        "collect_q",
+                                        "PICK",
+                                        challenge.request_type,
+                                        challenge.is_video,
+                                        src_label,
+                                        challenge.question,
+                                        note=f"{len(tasks)}/{total}" + (" ref" if ref_match else ""),
                                     )
                 else:
                     progress.errors += 1
