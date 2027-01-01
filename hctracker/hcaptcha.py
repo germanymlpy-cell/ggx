@@ -28,6 +28,7 @@ from .hsw_worker import HswWorker
 from .models import Challenge, FetchResult, build_challenge
 from .motion import SEC_CH_UA, UA, generate_motion_data
 from .normalize import is_allowed_type
+from .proxies import is_sticky_proxy, proxy_host_key, proxy_ttl_seconds, refresh_sticky_proxy
 from .terminal import emit_terminal
 
 log = logging.getLogger("hctracker.hcaptcha")
@@ -117,14 +118,24 @@ class _SharedState:
         self.stats_lock = threading.Lock()
         self.runtime: dict[str, _Runtime] = {t.sitekey: _Runtime() for t in settings.targets}
         self.proxy_index = 0
-        # Per-proxy health (indexed by position in settings.proxy_urls, never
-        # by URL, so credentials are never logged or exposed in status output).
+        # Mutable proxy list so sticky sessions expiring on TTL or errors can
+        # rotate cleanly in place. Never expose URLs/credentials in logs/status.
+        self.proxies: list[str] = list(settings.proxy_urls)
         self.proxy_index_by_url: dict[str, int] = {}
-        for idx, url in enumerate(settings.proxy_urls):
+        now = time.time()
+        self.proxy_minted_at: dict[int, float] = {}
+        self.host_counts: dict[str, int] = {}
+        for idx, url in enumerate(self.proxies):
             self.proxy_index_by_url.setdefault(url, idx)
+            self.proxy_minted_at[idx] = now
+            hk = proxy_host_key(url)
+            if hk:
+                self.host_counts[hk] = self.host_counts.get(hk, 0) + 1
         self.proxy_cooldown: dict[int, float] = {}
         self.proxy_failures: dict[int, int] = {}
         self.proxy_successes: dict[int, int] = {}
+        self.host_failures: dict[str, int] = {}
+        self.host_cooldown: dict[str, float] = {}
         # Next allowed request start per sitekey so parallel workers space
         # requests to the same target while different targets run in parallel.
         self.target_next: dict[str, float] = {}
@@ -236,11 +247,22 @@ class HCaptchaClient:
                     rt.consecutive_rate_limits = max(rt.consecutive_rate_limits, 1)
                     rt.cooldown_until = max(rt.cooldown_until, now + 5.0)
 
+    def _rotate_sticky_slot_locked(self, shared: _SharedState, idx: int, now: float) -> str:
+        """Mint a fresh sticky session token for slot `idx` if applicable."""
+        old_url = shared.proxies[idx]
+        new_url = refresh_sticky_proxy(old_url)
+        if new_url != old_url:
+            shared.proxy_index_by_url.pop(old_url, None)
+            shared.proxies[idx] = new_url
+            shared.proxy_index_by_url[new_url] = idx
+        shared.proxy_minted_at[idx] = now
+        return new_url
+
     def _next_proxy(self) -> str | None:
-        proxies = self.settings.proxy_urls
+        shared = self._shared
+        proxies = shared.proxies
         if not proxies:
             return None
-        shared = self._shared
         now = time.time()
         with shared.stats_lock:
             n = len(proxies)
@@ -248,24 +270,36 @@ class HCaptchaClient:
             fallback_idx: int | None = None
             fallback_until: float | None = None
             # Start after the previous index (round-robin) and skip any proxy
-            # currently in cooldown after 429/5xx/network failures.
+            # (or provider host) currently in cooldown.
             for step in range(1, n + 1):
                 idx = (start + step) % n
-                until = shared.proxy_cooldown.get(idx, 0.0)
+                url = proxies[idx]
+                hkey = proxy_host_key(url)
+                until = max(
+                    shared.proxy_cooldown.get(idx, 0.0),
+                    shared.host_cooldown.get(hkey, 0.0) if hkey else 0.0,
+                )
                 if until <= now:
+                    ttl = proxy_ttl_seconds(url)
+                    if ttl is not None and (now - shared.proxy_minted_at.get(idx, now)) >= ttl * 0.8:
+                        url = self._rotate_sticky_slot_locked(shared, idx, now)
                     shared.proxy_index = idx
-                    return proxies[idx]
+                    return url
                 if fallback_until is None or until < fallback_until:
                     fallback_until = until
                     fallback_idx = idx
             # Every proxy is cooling down: use the one that recovers soonest.
             assert fallback_idx is not None
+            url = proxies[fallback_idx]
+            ttl = proxy_ttl_seconds(url)
+            if ttl is not None and (now - shared.proxy_minted_at.get(fallback_idx, now)) >= ttl * 0.8:
+                url = self._rotate_sticky_slot_locked(shared, fallback_idx, now)
             shared.proxy_index = fallback_idx
             log.debug(
                 "all %d proxy(ies) cooling down; using #%d (ready in %.0fs)",
                 n, fallback_idx + 1, max(0.0, (fallback_until or now) - now),
             )
-            return proxies[fallback_idx]
+            return url
 
     def _mark_proxy(
         self, proxy: str | None, result: FetchResult | None, *, network_error: bool = False
@@ -274,9 +308,6 @@ class HCaptchaClient:
         if not proxy:
             return
         shared = self._shared
-        idx = shared.proxy_index_by_url.get(proxy)
-        if idx is None:
-            return
         status = result.status if result is not None else "error"
         failed = (
             network_error
@@ -285,6 +316,11 @@ class HCaptchaClient:
         )
         now = time.time()
         with shared.stats_lock:
+            idx = shared.proxy_index_by_url.get(proxy)
+            if idx is None:
+                return
+            hkey = proxy_host_key(proxy)
+            total_proxies = len(shared.proxies)
             if failed:
                 fails = shared.proxy_failures.get(idx, 0) + 1
                 shared.proxy_failures[idx] = fails
@@ -292,34 +328,66 @@ class HCaptchaClient:
                 cap = max(base, int(self.settings.proxy_max_cooldown_seconds))
                 delay = min(cap, base * (2 ** (fails - 1)))
                 shared.proxy_cooldown[idx] = now + delay
+                if is_sticky_proxy(proxy):
+                    self._rotate_sticky_slot_locked(shared, idx, now)
+
                 reason = "network error" if network_error else status
                 if status == "http_error" and result is not None and result.http_status:
                     reason = f"HTTP {result.http_status}"
                 log.info(
                     "proxy #%d of %d cooling down %.0fs after %s (fail streak %d)",
-                    idx + 1, len(self.settings.proxy_urls), delay, reason, fails,
+                    idx + 1, total_proxies, delay, reason, fails,
                 )
                 emit_terminal(
                     "error",
                     "NET",
-                    f"Proxy #{idx + 1}/{len(self.settings.proxy_urls)} cooling {delay:.0f}s ({reason})",
+                    f"Proxy #{idx + 1}/{total_proxies} cooling {delay:.0f}s ({reason})",
                 )
+
+                # If an entire proxy provider host fails repeatedly across entries,
+                # cool down the host temporarily so healthy providers handle traffic.
+                if hkey and (network_error or status in ("config_failed", "http_error")):
+                    hf = shared.host_failures.get(hkey, 0) + 1
+                    shared.host_failures[hkey] = hf
+                    multi_host = len(shared.host_counts) > 1
+                    if hf >= 5 and (multi_host or shared.host_counts.get(hkey, 1) > 1):
+                        h_delay = min(cap, base * (2 ** max(0, (hf // 5) - 1)))
+                        prev_until = shared.host_cooldown.get(hkey, 0.0)
+                        shared.host_cooldown[hkey] = now + h_delay
+                        if prev_until <= now:
+                            log.warning(
+                                "proxy provider %s cooling down %.0fs after %d consecutive errors",
+                                hkey, h_delay, hf,
+                            )
+                            emit_terminal(
+                                "error",
+                                "NET",
+                                f"Provider {hkey} cooling {h_delay:.0f}s ({hf} consecutive errors)",
+                            )
             elif status in ("challenge", "autopass", "no_challenge"):
                 shared.proxy_failures.pop(idx, None)
                 shared.proxy_cooldown.pop(idx, None)
                 shared.proxy_successes[idx] = shared.proxy_successes.get(idx, 0) + 1
+                if hkey:
+                    shared.host_failures.pop(hkey, None)
+                    shared.host_cooldown.pop(hkey, None)
             # Other statuses (e.g. HSW solve errors) neither penalise nor reset a proxy.
 
     def proxy_snapshot(self) -> dict[str, Any]:
         """Secret-free proxy pool health summary for /status and the dashboard."""
-        n = len(self.settings.proxy_urls)
         shared = self._shared
+        n = len(shared.proxies)
         now = time.time()
         with shared.stats_lock:
             cooling = 0
             soonest = 0.0
             for idx in range(n):
-                until = shared.proxy_cooldown.get(idx, 0.0)
+                url = shared.proxies[idx]
+                hkey = proxy_host_key(url)
+                until = max(
+                    shared.proxy_cooldown.get(idx, 0.0),
+                    shared.host_cooldown.get(hkey, 0.0) if hkey else 0.0,
+                )
                 if until > now:
                     cooling += 1
                     rem = until - now
@@ -331,6 +399,7 @@ class HCaptchaClient:
                 "soonest_ready_seconds": round(soonest, 1),
                 "failures": sum(shared.proxy_failures.values()),
                 "successes": sum(shared.proxy_successes.values()),
+                "providers": len(shared.host_counts),
             }
 
     def _pace_target(self, target: TargetSpec) -> None:

@@ -420,6 +420,8 @@ def _render_dashboard(snap: dict[str, Any]) -> str:
     last_progress = coll.get("last_progress") or {}
 
     bot_ready = bool(bot.get("ready"))
+    bot_conn = str(bot.get("connection_status") or ("ready" if bot_ready else "starting"))
+    bot_err = bot.get("last_error")
     tracker_enabled = bool(tracker.get("enabled", True))
     tracker_running = bool(tracker.get("running"))
     tracker_paused = bool(tracker.get("paused"))
@@ -431,7 +433,12 @@ def _render_dashboard(snap: dict[str, Any]) -> str:
     hsw_degraded = bool(hsw_init_error) or (hsw_errors_n >= 5 and hsw_errors_n > hsw_solves_n)
 
     if not bot_ready:
-        overall_label, overall_tone = "Starting up", "warn"
+        if bot_conn == "rate_limited":
+            overall_label, overall_tone = "Discord rate-limited", "warn"
+        elif bot_err:
+            overall_label, overall_tone = "Reconnecting Discord", "warn"
+        else:
+            overall_label, overall_tone = "Starting up", "warn"
     elif (tracker_enabled and not tracker_running) or hsw_degraded:
         overall_label, overall_tone = "Degraded", "warn"
     else:
@@ -493,11 +500,27 @@ def _render_dashboard(snap: dict[str, Any]) -> str:
     )
 
     # ── Bot panel ────────────────────────────────────────────────────────
+    if bot_ready:
+        bot_pill = _pill("Ready", "good", dot=True)
+    elif bot_conn == "rate_limited":
+        bot_pill = _pill("Rate-limited (429)", "warn", dot=True)
+    elif bot_err:
+        bot_pill = _pill("Retrying", "warn", dot=True)
+    else:
+        bot_pill = _pill("Starting", "warn", dot=True)
+
+    next_retry = bot.get("next_retry_at")
+    retry_txt = "—"
+    if next_retry and not bot_ready:
+        rem = max(0, int(float(next_retry) - time.time()))
+        retry_txt = f"in {rem}s"
+
     bot_rows = _kv_rows(
         [
-            ("Status", _pill("Ready" if bot_ready else "Starting", "good" if bot_ready else "warn", dot=True)),
+            ("Status", bot_pill),
             ("Account", f'<span class="mono">{_esc(bot.get("user") or "—")}</span>'),
-            ("Gateway latency", f'{_esc(bot.get("latency_ms"))} ms' if bot.get("latency_ms") is not None else '<span class="v-muted">—</span>'),
+            ("Transport", f'<span class="mono">{_esc(bot.get("proxy_mode") or "direct")}</span>'),
+            ("Gateway latency", f'{_esc(bot.get("latency_ms"))} ms' if bot.get("latency_ms") is not None else (f'<span class="v-muted">retry {_esc(retry_txt)}</span>' if next_retry and not bot_ready else '<span class="v-muted">—</span>')),
             ("Uptime", _esc(uptime)),
             ("Bot ready since", _esc(_fmt_utc(bot.get("ready_at"), "%Y-%m-%d %H:%M UTC"))),
             ("Version", _esc(snap.get("version") or "—")),
@@ -509,7 +532,7 @@ def _render_dashboard(snap: dict[str, Any]) -> str:
     bot_panel = (
         f'<section class="panel" id="bot"><div class="panel-head">'
         f'<h2 class="panel-title">{_icon("cpu")}Bot</h2>{_pill("Discord gateway", "info")}</div>'
-        f'{bot_rows}</section>'
+        f'{bot_rows}{_error_alert(bot_err if not bot_ready else None)}</section>'
     )
 
     # ── Tracker panel ────────────────────────────────────────────────────

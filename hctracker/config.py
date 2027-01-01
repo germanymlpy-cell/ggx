@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .proxies import expand_proxy_pool
+
 from .catalog import DEFAULT_TARGETS
 
 TRUE_VALUES = {"1", "true", "yes", "on", "y"}
@@ -72,6 +74,10 @@ class Settings:
     discord_channel_id: str = ""
     discord_owner_id: str = ""
     discord_guild_id: str = ""
+    discord_proxy: str = ""
+    discord_proxy_fallback: bool = True
+    sync_commands_on_start: bool = True
+    force_command_sync: bool = False
     # Storage
     data_dir: Path = field(default_factory=lambda: Path("./data"))
     tmp_dir: Path = field(default_factory=lambda: Path(tempfile.gettempdir()) / "hctracker")
@@ -202,15 +208,10 @@ def _parse_proxies() -> list[str]:
             pass
     if raw:
         items.extend(raw.replace("\n", ",").split(","))
-    # Deduplicate while preserving order (rotating endpoints first, then sticky).
-    seen: set[str] = set()
-    out: list[str] = []
-    for item in items:
-        value = item.strip()
-        if value and value not in seen:
-            seen.add(value)
-            out.append(value)
-    return out
+    # Deduplicate, mint sticky sessions from rotating bases when needed, and
+    # interleave providers fairly so one failing provider does not starve others.
+    auto_sticky = max(0, min(200, _env_int("PROXY_AUTO_STICKY_COUNT", 25)))
+    return expand_proxy_pool(items, auto_sticky_count=auto_sticky)
 
 
 def load_settings(env_file: str | Path = ".env") -> Settings:
@@ -226,6 +227,10 @@ def load_settings(env_file: str | Path = ".env") -> Settings:
         discord_channel_id=os.environ.get("DISCORD_CHANNEL_ID", "").strip(),
         discord_owner_id=os.environ.get("DISCORD_OWNER_ID", "").strip(),
         discord_guild_id=os.environ.get("DISCORD_GUILD_ID", "").strip(),
+        discord_proxy=os.environ.get("DISCORD_PROXY", "").strip(),
+        discord_proxy_fallback=_env_bool("DISCORD_PROXY_FALLBACK", True),
+        sync_commands_on_start=_env_bool("SYNC_COMMANDS_ON_START", True),
+        force_command_sync=_env_bool("FORCE_COMMAND_SYNC", False),
         data_dir=data_dir,
         tmp_dir=tmp_dir,
         mongodb_uri=os.environ.get("MONGODB_URI", "").strip(),
@@ -302,4 +307,6 @@ def public_config_summary(s: Settings) -> dict[str, Any]:
         "scrap_workers": s.scrap_workers,
         "hsw_workers": s.hsw_workers,
         "reference_max_side": s.reference_max_side,
+        "discord_proxy_fallback": s.discord_proxy_fallback,
+        "discord_proxy_configured": bool(s.discord_proxy),
     }

@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import logging
+import random
 import re
 import shutil
 import sys
@@ -13,6 +14,7 @@ import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from .catalog import CATALOG_VERSION
 from .collector import CollectRequest, Collector, counts_line, quota_for_question
@@ -20,8 +22,10 @@ from .config import Settings, TargetSpec, load_settings, public_config_summary
 from .hcaptcha import HCaptchaClient
 from .hsw_worker import HswWorker
 from .normalize import is_allowed_type
+from .proxies import interleave_proxies, refresh_sticky_proxy
 from .review import scrape_review_samples
 from .storage import create_storage
+from .terminal import emit_terminal
 
 log = logging.getLogger("hctracker.cli")
 
@@ -52,6 +56,72 @@ def _select_targets(settings: Settings, sitekey: str | None) -> list[Any]:
 # ── run ──────────────────────────────────────────────────────────────────
 
 
+def _summarize_discord_error(exc: BaseException) -> tuple[bool, bool, str]:
+    """Return `(fatal_auth, rate_limited, clean_summary)` without dumping Cloudflare HTML."""
+    import discord
+
+    if isinstance(exc, discord.LoginFailure):
+        return True, False, f"Discord authentication failed: {exc}"
+    status = getattr(exc, "status", None)
+    raw = str(exc or "")
+    low = raw.lower()
+    is_cf_or_429 = (
+        status == 429
+        or "429 too many requests" in low
+        or "error 1015" in low
+        or "<span>1015</span>" in low
+        or "rate limited" in low
+        or "cloudflare" in low
+    )
+    if is_cf_or_429:
+        cf_code = re.search(r"<span>(\d{4})</span>", raw)
+        ray = re.search(r"Ray ID:\s*(?:<strong[^>]*>)?([0-9a-fA-F]+)", raw)
+        bits = ["Discord HTTP 429"]
+        if cf_code:
+            bits.append(f"Cloudflare Error {cf_code.group(1)}")
+        elif "cloudflare" in low:
+            bits.append("Cloudflare rate limit")
+        if ray:
+            bits.append(f"Ray {ray.group(1)}")
+        return False, True, " · ".join(bits)
+    # Strip HTML tags if any error body included HTML
+    clean = re.sub(r"<[^>]+>", " ", raw)
+    clean = re.sub(r"\s+", " ", clean).strip()
+    return False, False, f"{type(exc).__name__}: {clean[:180]}"
+
+
+def _discord_connection_candidates(settings: Settings) -> list[tuple[str | None, str]]:
+    """Ordered Discord transport candidates: explicit proxy or direct, plus HTTP proxy fallbacks."""
+    candidates: list[tuple[str | None, str]] = []
+    explicit = settings.discord_proxy.strip()
+    if explicit:
+        candidates.append((explicit, "DISCORD_PROXY"))
+    else:
+        candidates.append((None, "direct"))
+
+    if settings.discord_proxy_fallback:
+        http_proxies: list[tuple[int, str]] = []
+        for idx, url in enumerate(settings.proxy_urls):
+            scheme = urlsplit(url).scheme.lower()
+            if scheme in ("http", "https") and url != explicit:
+                http_proxies.append((idx + 1, refresh_sticky_proxy(url)))
+        idx_by_url = {u: pno for pno, u in http_proxies}
+        interleaved = interleave_proxies([u for _, u in http_proxies])
+        if len(interleaved) > 1:
+            offset = random.randrange(len(interleaved))
+            interleaved = interleaved[offset:] + interleaved[:offset]
+        chosen: list[str] = []
+        for u in interleaved:
+            if u not in chosen:
+                chosen.append(u)
+            if len(chosen) >= 6:
+                break
+        for u in chosen:
+            pno = idx_by_url.get(u, 0)
+            candidates.append((u, f"proxy #{pno}/{len(settings.proxy_urls)}"))
+    return candidates
+
+
 async def _run_bot(settings: Settings) -> int:
     from .bot import HCTrackerBot
     from .web import start_web_server
@@ -70,28 +140,135 @@ async def _run_bot(settings: Settings) -> int:
     if settings.auto_collect_on_start and not settings.discord_channel_id:
         log.warning("AUTO_COLLECT_ON_START is enabled but DISCORD_CHANNEL_ID is unset")
 
-    bot = HCTrackerBot(settings)
+    started_at = time.time()
+    conn_state: dict[str, Any] = {
+        "status": "connecting",
+        "attempt": 0,
+        "proxy_mode": "DISCORD_PROXY" if settings.discord_proxy else "direct",
+        "last_error": None,
+        "last_error_at": None,
+        "next_retry_at": None,
+    }
+    state_holder: dict[str, Any] = {"bot": None}
+
+    async def status_provider(quick: bool = False) -> dict[str, Any]:
+        bot_obj = state_holder.get("bot")
+        if bot_obj is not None and not bot_obj.is_closed():
+            try:
+                snap = await bot_obj.get_status_snapshot(quick=quick)
+                snap["bot"]["connection_status"] = (
+                    "ready" if bot_obj.is_ready() else conn_state["status"]
+                )
+                snap["bot"]["proxy_mode"] = bot_obj.discord_proxy_label
+                snap["bot"]["attempts"] = conn_state["attempt"]
+                if not bot_obj.is_ready():
+                    snap["bot"]["last_error"] = conn_state["last_error"]
+                    snap["bot"]["next_retry_at"] = conn_state["next_retry_at"]
+                return snap
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "version": settings.app_version,
+            "uptime_seconds": round(time.time() - started_at, 1),
+            "config": public_config_summary(settings),
+            "bot": {
+                "ready": False,
+                "user": None,
+                "latency_ms": None,
+                "ready_at": None,
+                "connection_status": conn_state["status"],
+                "proxy_mode": conn_state["proxy_mode"],
+                "attempts": conn_state["attempt"],
+                "last_error": conn_state["last_error"],
+                "last_error_at": conn_state["last_error_at"],
+                "next_retry_at": conn_state["next_retry_at"],
+                "auto_collect_on_start": settings.auto_collect_on_start,
+                "startup_temp_cleanup_removed": 0,
+            },
+            "hcaptcha": {
+                "version": "",
+                "hsw": {"workers": settings.hsw_workers, "solves": 0, "solve_errors": 0, "restarts": 0},
+                "proxy_stats": {
+                    "total": len(settings.proxy_urls),
+                    "cooling_down": 0,
+                    "failures": 0,
+                    "successes": 0,
+                },
+            },
+            "tracker": {"enabled": settings.tracker_enabled, "running": False, "paused": False, "cycles": 0},
+            "collector": {"active_jobs": [], "last_progress": None},
+            "storage": {"backend": "waiting for discord"} if not quick else {},
+            "targets": [],
+            "subscriptions": [],
+        }
+
     runner = None
     try:
-        runner = await start_web_server(settings, bot.get_status_snapshot)
+        runner = await start_web_server(settings, status_provider)
     except Exception as exc:
         log.error("could not start web server on %s:%s: %s", settings.web_host, settings.port, exc)
-        await bot.close()
         return 1
+
     exit_code = 0
+    backoff_round = 0
     try:
-        await bot.start(token)
+        while True:
+            candidates = _discord_connection_candidates(settings)
+            for idx, (proxy_url, proxy_label) in enumerate(candidates):
+                conn_state["attempt"] += 1
+                conn_state["proxy_mode"] = proxy_label
+                conn_state["status"] = "connecting"
+                conn_state["next_retry_at"] = None
+
+                bot = HCTrackerBot(
+                    settings,
+                    discord_proxy=proxy_url,
+                    discord_proxy_label=proxy_label,
+                )
+                state_holder["bot"] = bot
+                emit_terminal("system", "DISC", f"Connecting to Discord ({proxy_label}, attempt #{conn_state['attempt']})")
+                try:
+                    await bot.start(token)
+                    return 0
+                except KeyboardInterrupt:
+                    return 0
+                except Exception as exc:
+                    fatal_auth, rate_limited, summary = _summarize_discord_error(exc)
+                    conn_state["last_error"] = summary
+                    conn_state["last_error_at"] = time.time()
+                    conn_state["status"] = "rate_limited" if rate_limited else "error"
+                    log.error("Discord login/gateway failed (%s): %s", proxy_label, summary)
+                    emit_terminal("error", "DISC", f"{proxy_label}: {summary}")
+                    if fatal_auth:
+                        return 2
+                finally:
+                    state_holder["bot"] = None
+                    try:
+                        if not bot.is_closed():
+                            await bot.close()
+                    except Exception:
+                        pass
+
+                # Quick failover to the next HTTP proxy candidate before sleeping long.
+                if idx + 1 < len(candidates):
+                    delay = random.uniform(4.0, 7.0)
+                    conn_state["next_retry_at"] = time.time() + delay
+                    log.info("switching Discord connection to %s in %.1fs", candidates[idx + 1][1], delay)
+                    await asyncio.sleep(delay)
+
+            backoff_round += 1
+            wait_s = min(600.0, 60.0 * (2 ** (backoff_round - 1))) + random.uniform(2.0, 15.0)
+            conn_state["next_retry_at"] = time.time() + wait_s
+            log.warning(
+                "Discord unavailable across %d transport(s); keeping web server alive and retrying in %.0fs",
+                len(candidates), wait_s,
+            )
+            emit_terminal("error", "DISC", f"Backing off {wait_s:.0f}s before next Discord retry round")
+            await asyncio.sleep(wait_s)
     except KeyboardInterrupt:
         pass
-    except Exception as exc:
-        log.error("bot stopped with error: %s: %s", type(exc).__name__, exc)
-        exit_code = 1
     finally:
-        try:
-            if not bot.is_closed():
-                await bot.close()
-        except Exception:
-            pass
         try:
             if runner is not None:
                 await runner.cleanup()

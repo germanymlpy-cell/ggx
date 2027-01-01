@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import json
 import logging
 import re
 import time
+from urllib.parse import unquote, urlsplit
 import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -363,11 +365,43 @@ class TerminalSession:
     created_at: float = field(default_factory=time.time)
 
 
+def _split_proxy_url(proxy_url: str | None) -> tuple[str | None, aiohttp.BasicAuth | None]:
+    """Split `http://user:pass@host:port` into `(clean_url, aiohttp.BasicAuth)` safely."""
+    raw = str(proxy_url or "").strip()
+    if not raw:
+        return None, None
+    parsed = urlsplit(raw)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        return None, None
+    host = parsed.hostname
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{parsed.port}" if parsed.port else host
+    clean_url = f"{parsed.scheme.lower()}://{netloc}"
+    auth = None
+    if parsed.username is not None:
+        auth = aiohttp.BasicAuth(unquote(parsed.username), unquote(parsed.password or ""))
+    return clean_url, auth
+
+
 class HCTrackerBot(commands.Bot):
-    def __init__(self, settings: Settings) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        discord_proxy: str | None = None,
+        discord_proxy_label: str = "direct",
+    ) -> None:
         intents = discord.Intents.default()
-        super().__init__(command_prefix=commands.when_mentioned, intents=intents, help_command=None)
+        proxy_clean, proxy_auth = _split_proxy_url(discord_proxy)
+        kwargs: dict[str, Any] = {}
+        if proxy_clean is not None:
+            kwargs["proxy"] = proxy_clean
+            if proxy_auth is not None:
+                kwargs["proxy_auth"] = proxy_auth
+        super().__init__(command_prefix=commands.when_mentioned, intents=intents, help_command=None, **kwargs)
         self.settings = settings
+        self.discord_proxy_label = discord_proxy_label if proxy_clean is not None else "direct"
         self.started_at = time.time()
         self.ready_at: float | None = None
         self.storage: BaseStorage | None = None
@@ -426,17 +460,40 @@ class HCTrackerBot(commands.Bot):
             self.tree.add_command(cmd)
         self.tree.on_error = self._on_tree_error
 
-        try:
-            if s.discord_guild_id:
-                guild = discord.Object(id=int(s.discord_guild_id))
-                self.tree.copy_global_to(guild=guild)
-                synced = await self.tree.sync(guild=guild)
-                log.info("synced %d slash command(s) to guild %s", len(synced), s.discord_guild_id)
-            else:
-                synced = await self.tree.sync()
-                log.info("synced %d global slash command(s)", len(synced))
-        except Exception as exc:
-            log.exception("slash command sync failed: %s", exc)
+        if not s.sync_commands_on_start:
+            log.info("skipping slash command sync (SYNC_COMMANDS_ON_START=false)")
+        else:
+            try:
+                cmd_payload = json.dumps(
+                    [c.to_dict(self.tree) for c in sorted(self.tree.get_commands(), key=lambda x: x.name)],
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                cmd_hash = hashlib.sha1(cmd_payload.encode("utf-8")).hexdigest()[:16]
+                scope_key = (
+                    f"command_sync_hash:guild_{s.discord_guild_id}"
+                    if s.discord_guild_id
+                    else "command_sync_hash:global"
+                )
+                prev_hash = None
+                try:
+                    prev_hash = await self.storage.kv_get(scope_key)
+                except Exception:
+                    prev_hash = None
+                if prev_hash == cmd_hash and not s.force_command_sync:
+                    log.info("slash command signatures unchanged (%s); skipping redundant sync", cmd_hash)
+                elif s.discord_guild_id:
+                    guild = discord.Object(id=int(s.discord_guild_id))
+                    self.tree.copy_global_to(guild=guild)
+                    synced = await self.tree.sync(guild=guild)
+                    log.info("synced %d slash command(s) to guild %s", len(synced), s.discord_guild_id)
+                    await self.storage.kv_set(scope_key, cmd_hash)
+                else:
+                    synced = await self.tree.sync()
+                    log.info("synced %d global slash command(s)", len(synced))
+                    await self.storage.kv_set(scope_key, cmd_hash)
+            except Exception as exc:
+                log.exception("slash command sync failed: %s", exc)
 
     async def on_ready(self) -> None:
         log.info("logged in as %s (id=%s)", self.user, getattr(self.user, "id", None))
@@ -910,9 +967,10 @@ class HCTrackerBot(commands.Bot):
             log.debug("ephemeral followup failed", exc_info=True)
 
     def _is_action_authorized(self, interaction: discord.Interaction) -> bool:
-        owner = self.settings.discord_owner_id.strip()
-        if owner:
-            return str(interaction.user.id) == owner
+        raw = self.settings.discord_owner_id.strip()
+        owners = {part.strip() for part in raw.replace(";", ",").split(",") if part.strip()}
+        if owners:
+            return str(interaction.user.id) in owners
         if interaction.guild is None:
             return True
         perms = getattr(interaction.user, "guild_permissions", None)
@@ -1795,7 +1853,7 @@ class HCTrackerBot(commands.Bot):
                 if cur_key == last_key:
                     continue
                 now_m = time.monotonic()
-                wait_edit = 3.5 - (now_m - last_edit)
+                wait_edit = 5.0 - (now_m - last_edit)
                 if wait_edit > 0:
                     await asyncio.sleep(wait_edit)
                 if not session.live or session.stopped or self._closing:
@@ -1954,6 +2012,7 @@ class HCTrackerBot(commands.Bot):
                 "user": str(self.user) if self.user else None,
                 "latency_ms": round(self.latency * 1000, 1) if self.is_ready() else None,
                 "ready_at": self.ready_at,
+                "proxy_mode": self.discord_proxy_label,
                 "auto_collect_on_start": s.auto_collect_on_start,
                 "startup_temp_cleanup_removed": self._startup_cleanup_removed,
             },

@@ -218,6 +218,7 @@ Default `/scrap` budget: `SCRAP_TIME_LIMIT_SECONDS=240`, `SCRAP_MAX_ATTEMPTS=600
 | Symptom | Fix |
 | --- | --- |
 | Deploy fails during build | Check Render build logs; Playwright Chromium install needs ~2 GB ephemeral disk (default is fine). |
+| `429 Too Many Requests` / `Cloudflare Error 1015` on Discord login | Render's shared outbound IP was temporarily rate-limited by Cloudflare on `discord.com`. The web server now stays alive (`/health` returns `200`, no `502` crash loop), skips unchanged command syncs on restart (`SYNC_COMMANDS_ON_START=true`), rotates through HTTP proxies from `PROXY_URLS` (`DISCORD_PROXY_FALLBACK=true`) or `DISCORD_PROXY`, and backs off cleanly (`60s` → `600s`). |
 | `/health` returns 503 or times out | Service still building/starting. Verify the service exposes `PORT=8080` and `WEB_HOST=0.0.0.0` (defaults in `render.yaml` / Dockerfile). |
 | Slash commands missing | Set `DISCORD_GUILD_ID` to your server ID for instant sync and restart; otherwise wait up to 1 h for global sync. Ensure the bot was invited with `applications.commands`. |
 | “You are not authorized” | Set `DISCORD_OWNER_ID` to your Discord user ID (or clear it and grant Manage Server). |
